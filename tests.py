@@ -1,0 +1,222 @@
+"""Integration tests; use a throwaway database, never the actual ledger."""
+import datetime as dt, os, re, secrets, sqlite3, tempfile, unittest
+from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
+from urllib.parse import urlsplit
+from fastapi.testclient import TestClient
+
+TMP=tempfile.TemporaryDirectory()
+os.environ['CASHPOINT_DB']=str(Path(TMP.name)/'test.sqlite3')
+# Never let tests touch the application's actual database. A PostgreSQL test URL
+# must point to a disposable, empty local server explicitly named cashpoint_test.
+os.environ.pop('CASHPOINT_DATABASE_URL',None)
+test_url=os.getenv('CASHPOINT_TEST_POSTGRES_URL','')
+if test_url:
+    parsed=urlsplit(test_url)
+    if parsed.hostname not in ('127.0.0.1','localhost') or parsed.username!='cashpoint_test':
+        raise RuntimeError('PostgreSQL test database must be a disposable localhost instance, user cashpoint_test.')
+    os.environ['CASHPOINT_DATABASE_URL']=test_url
+os.environ['CASHPOINT_SECURE_COOKIE']='0'
+os.environ['CASHPOINT_ALLOW_SIGNUP']='1'
+import app
+
+PW='Test-only-password-2026!'
+
+def hidden(r,k):
+    m=re.search(r'name="'+k+r'" value="([^"]+)"',r.text)
+    if not m: raise AssertionError(f'Missing form token {k}: {r.status_code} {r.text[:300]}')
+    return m.group(1)
+
+def signup(code,name):
+    cli=TestClient(app.app,follow_redirects=False)
+    token=hidden(cli.get('/signup'),'signup_csrf')
+    r=cli.post('/signup',data={'signup_csrf':token,'org_code':code,'org_name':name,'name':'Owner '+code,'username':'admin','password':PW,'confirm':PW})
+    assert r.status_code==200, r.text
+    return cli
+
+def login(cli,code,user,expected=303,password=PW):
+    token=hidden(cli.get('/login'),'login_csrf')
+    r=cli.post('/login',data={'login_csrf':token,'org_code':code,'username':user,'password':password})
+    assert r.status_code==expected,r.text
+    return r
+
+def send(cli,path,data,formpath=None,req_id=None):
+    page=cli.get(formpath or path)
+    token=hidden(page,'csrf')
+    return cli.post(path,data={'csrf':token,'request_id':req_id or secrets.token_urlsafe(24),**data})
+
+def rid(response):
+    assert response.status_code==303,response.text
+    return int(response.headers['location'].split('/')[-1])
+
+class IntegrationTests(unittest.TestCase):
+    def test_tenancy_and_ledger(self):
+        public=TestClient(app.app,follow_redirects=False)
+        self.assertNotIn('/platform/login',public.get('/login').text)
+        self.assertNotIn('دخول مدير المنصة',public.get('/login').text)
+        self.assertNotIn('/platform/login',public.get('/signup').text)
+        self.assertEqual(public.get('/platform/login').status_code,200)
+        self.assertEqual(public.get('/healthz').json(),{'status':'ok'})
+        a=signup('alpha','Alpha Institute'); b=signup('beta','Beta Institute')
+        # Public registration is pending and cannot be activated by an institution owner.
+        self.assertEqual(login(a,'alpha','admin',expected=403).status_code,403)
+        self.assertEqual(a.get('/management').status_code,303)
+        self.assertEqual(a.get('/platform').headers.get('location'),'/platform/login')
+        with app.transaction() as c:
+            orgs={r['code']:r['id'] for r in c.execute('SELECT * FROM organizations')}
+            self.assertEqual(c.execute('SELECT status FROM organizations WHERE id=?',(orgs['alpha'],)).fetchone()[0],'pending')
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM points WHERE org_id=?',(orgs['alpha'],)).fetchone()[0],1)
+            c.execute('INSERT INTO platform_admins(username,name,password) VALUES(?,?,?)',('superadmin','Platform Admin',app.password_hash(PW)))
+        admin=TestClient(app.app,follow_redirects=False)
+        token=hidden(admin.get('/platform/login'),'platform_csrf')
+        self.assertEqual(admin.post('/platform/login',data={'platform_csrf':token,'username':'admin','password':PW}).status_code,401)
+        token=hidden(admin.get('/platform/login'),'platform_csrf')
+        self.assertEqual(admin.post('/platform/login',data={'platform_csrf':token,'username':'superadmin','password':PW}).status_code,303)
+        self.assertEqual(admin.get('/platform').status_code,200)
+        self.assertEqual(admin.get('/ledger').headers.get('location'),'/login')
+        self.assertEqual(admin.get('/management').headers.get('location'),'/login')
+        until=(dt.datetime.now(dt.timezone.utc).date()+dt.timedelta(days=30)).isoformat()
+        for oid in orgs.values():
+            self.assertEqual(send(admin,f'/platform/org/{oid}',{'action':'activate','until':until,'amount':'500','payment_reference':'SUB-1','reason':'subscription paid'}).status_code,303)
+        login(a,'ALPHA','ADMIN'); login(b,'beta','admin')
+        self.assertEqual(a.get('/platform').headers.get('location'),'/platform/login')
+        self.assertEqual(a.post(f"/platform/org/{orgs['alpha']}",data={'action':'suspend','reason':'forged'}).headers.get('location'),'/platform/login')
+        for client,point in [(a,'Alpha Branch'),(b,'Beta Branch')]:
+            self.assertEqual(send(client,'/management',{'action':'point','name':point}).status_code,303)
+        with app.connect() as c:
+            orgs={r['code']:r['id'] for r in c.execute('SELECT * FROM organizations')}
+            ap=c.execute('SELECT id FROM points WHERE org_id=? AND name=?',(orgs['alpha'],'Alpha Branch')).fetchone()[0]
+            bp=c.execute('SELECT id FROM points WHERE org_id=? AND name=?',(orgs['beta'],'Beta Branch')).fetchone()[0]
+            aw=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='Bankily'",(orgs['alpha'],)).fetchone()[0]
+            bw=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='Bankily'",(orgs['beta'],)).fetchone()[0]
+        # Both owners can use identical worker login names without sharing credentials/tenants.
+        for client,p,name,user in [(a,ap,'Alpha Worker 1','worker'),(a,ap,'Alpha Worker 2','worker2'),(b,bp,'Beta Worker 1','worker')]:
+            self.assertEqual(send(client,'/management',{'action':'worker','point_id':p,'name':name,'username':user,'password':PW}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'worker','point_id':ap,'name':'Duplicate','username':'WORKER','password':PW}).status_code,400)
+        for client,p,w in [(a,ap,aw),(b,bp,bw)]:
+            rid(send(client,'/funding',{'point_id':p,'kind':'cash_add','amount':'1000','note':'opening cash'}))
+            rid(send(client,'/funding',{'point_id':p,'kind':'wallet_add','wallet_id':w,'amount':'800','note':'opening wallet'}))
+        w1=TestClient(app.app,follow_redirects=False); login(w1,'alpha','worker')
+        w2=TestClient(app.app,follow_redirects=False); login(w2,'alpha','worker2')
+        wb=TestClient(app.app,follow_redirects=False); login(wb,'beta','worker')
+        # Repeat submit is idempotent. Worker cannot switch branches by forging the point ID.
+        nonce=secrets.token_urlsafe(24)
+        payload={'point_id':bp,'wallet_id':aw,'kind':'cashin','amount':'100','fee':'5','reference':'ALPHA-PRIVATE-REF'}
+        ar=rid(send(w1,'/entry',payload,req_id=nonce)); self.assertEqual(rid(send(w1,'/entry',payload,req_id=nonce)),ar)
+        br=rid(send(wb,'/entry',{'wallet_id':bw,'kind':'cashout','amount':'50','fee':'2','reference':'BETA-PRIVATE-REF'}))
+        ar2=rid(send(w2,'/entry',{'wallet_id':aw,'kind':'cashout','amount':'10','fee':'1','reference':'ALPHA-WORKER2'}))
+        deposit=rid(send(w1,'/deposits',{'name':'Alpha Depositor','phone':'12345678','amount':'300','note':'private deposit'}))
+        bdeposit=rid(send(wb,'/deposits',{'name':'Beta Depositor','phone':'87654321','amount':'100'}))
+        # Tenant and worker isolation: pages and direct object IDs.
+        for path in ['/','/management','/ledger','/deposits','/funding','/export']:
+            r=a.get(path); self.assertEqual(r.status_code,200,path)
+            self.assertNotIn('Beta Branch',r.text,path); self.assertNotIn('Beta Depositor',r.text,path); self.assertNotIn('BETA-PRIVATE-REF',r.text,path)
+        self.assertIn('Alpha Depositor',a.get('/deposits').text)
+        for cli,other in [(a,br),(b,ar),(w1,ar2),(w1,br),(w2,deposit),(wb,bdeposit+1)]:
+            self.assertEqual(cli.get(f'/receipt/{other}').status_code,403)
+        self.assertEqual(w1.get(f'/receipt/{ar}').status_code,200)
+        self.assertIn('Alpha Depositor',w1.get('/my-work').text)
+        self.assertNotIn(str(ar2)+'</a>',w1.get('/my-work').text)
+        for path in ['/management','/funding','/ledger','/export',f'/reverse/{ar}']:
+            self.assertEqual(w1.get(path).status_code,403,path)
+        self.assertEqual(send(w1,'/entry',{'wallet_id':bw,'kind':'cashin','amount':'1','fee':'0'}).status_code,400)
+        self.assertEqual(send(a,'/funding',{'point_id':bp,'kind':'cash_add','amount':'1','note':'forged'}).status_code,400)
+        self.assertEqual(send(w1,'/refund',{'person_id':1,'amount':'1','note':'forged'},'/deposits').status_code,403)
+        self.assertEqual(a.get(f'/reverse/{br}').status_code,400)
+        with app.connect() as c:
+            aperson=c.execute('SELECT id FROM people WHERE org_id=?',(orgs['alpha'],)).fetchone()[0]
+            bperson=c.execute('SELECT id FROM people WHERE org_id=?',(orgs['beta'],)).fetchone()[0]
+            buid=c.execute("SELECT id FROM users WHERE org_id=? AND role='worker'",(orgs['beta'],)).fetchone()[0]
+            self.assertEqual(c.execute('SELECT point_id FROM ledger WHERE id=?',(ar,)).fetchone()[0],ap)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM ledger WHERE request_id=?',(nonce,)).fetchone()[0],1)
+            with self.assertRaises(sqlite3.IntegrityError): c.execute('INSERT INTO people(org_id,point_id,name) VALUES(?,?,?)',(orgs['alpha'],bp,'forged'))
+        self.assertEqual(a.get(f'/person/{bperson}').status_code,400)
+        self.assertEqual(send(a,'/refund',{'person_id':bperson,'amount':'1','note':'forged'},'/deposits').status_code,400)
+        self.assertEqual(send(a,'/management',{'action':'toggle','user_id':buid}).status_code,400)
+        # Prior to refund: cash 1396, float 710, liability 300, fee 6.
+        with app.connect() as c:
+            bal=c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(orgs['alpha'],)).fetchone()
+            self.assertEqual(tuple(bal),(139600,71000,30000,600))
+        # Earmarked cash cannot be removed even if total cash is sufficient.
+        self.assertEqual(send(a,'/funding',{'point_id':ap,'kind':'cash_remove','amount':'1200','note':'reserved'}).status_code,400)
+        self.assertEqual(send(a,'/refund',{'person_id':aperson,'amount':'301','note':'excess'},'/deposits').status_code,400)
+        rid(send(a,'/refund',{'person_id':aperson,'amount':'100','note':'return cash'},'/deposits'))
+        rid(send(a,f'/reverse/{ar2}',{'note':'correction'}))
+        self.assertEqual(a.get(f'/reverse/{ar2}').status_code,400)
+        with app.connect() as c:
+            bal=c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(orgs['alpha'],)).fetchone()
+            self.assertEqual(tuple(bal),(130500,70000,20000,500))
+        self.assertIn('ALPHA-PRIVATE-REF',a.get('/export').text)
+        self.assertNotIn('BETA-PRIVATE-REF',a.get('/export').text)
+        self.assertEqual(w1.post('/entry',data={'wallet_id':aw,'amount':'10','kind':'cashin','fee':'0'}).status_code,400)
+        self.assertEqual(w1.get('/static/style.css').status_code,200)
+        self.assertEqual(w1.get('/account').status_code,200)
+        self.assertEqual(send(w1,'/account',{'current_password':PW,'password':'Replacement-password-2026!','confirm':'Replacement-password-2026!'}).status_code,303)
+        self.assertEqual(w1.get('/my-work').status_code,303)
+        login_token=hidden(w1.get('/login'),'login_csrf')
+        self.assertEqual(w1.post('/login',data={'login_csrf':login_token,'org_code':'alpha','username':'worker','password':'Replacement-password-2026!'}).status_code,303)
+        self.assertEqual(w1.get('/my-work').status_code,200)
+        # Platform admin may manage subscriptions but not see tenant transactions or personal deposits.
+        screen=admin.get('/platform').text
+        self.assertIn('Alpha Institute',screen); self.assertIn('Beta Institute',screen)
+        self.assertNotIn('Alpha Depositor',screen); self.assertNotIn('ALPHA-PRIVATE-REF',admin.get('/platform/history').text)
+        self.assertEqual(admin.get(f'/receipt/{ar}').headers.get('location'),'/login')
+        oid=orgs['alpha']; admin_path=f'/platform/org/{oid}'
+        stale_csrf=hidden(w1.get('/entry'),'csrf')
+        stale_owner_csrf=hidden(a.get('/management'),'csrf')
+        self.assertEqual(admin.post(admin_path,data={'action':'suspend','reason':'missing csrf'}).status_code,400)
+        self.assertEqual(send(admin,admin_path,{'action':'suspend','reason':'Unpaid'}).status_code,303)
+        # Existing tenant sessions revoked, including browser forms already opened before suspension.
+        for cli,path in [(a,'/'),(a,'/export'),(w1,'/my-work'),(w2,f'/receipt/{ar2}')]:
+            self.assertEqual(cli.get(path).headers.get('location'),'/login')
+        self.assertEqual(w1.post('/entry',data={'csrf':stale_csrf,'request_id':secrets.token_urlsafe(24),'wallet_id':aw,'kind':'cashin','amount':'1','fee':'0'}).headers.get('location'),'/login')
+        self.assertEqual(a.post('/management',data={'csrf':stale_owner_csrf,'action':'point','name':'forged'}).headers.get('location'),'/login')
+        self.assertEqual(login(a,'alpha','admin',expected=403).status_code,403)
+        self.assertEqual(login(w1,'alpha','worker',expected=403,password='Replacement-password-2026!').status_code,403)
+        self.assertEqual(b.get('/').status_code,200); self.assertEqual(wb.get('/my-work').status_code,200)
+        self.assertIn('Unpaid',admin.get(admin_path).text)
+        # Renewal restores access, not old sessions; no financial data or ledger balances are changed.
+        nonce2=secrets.token_urlsafe(24)
+        renewal={'action':'activate','until':until,'amount':'500','payment_reference':'SUB-2','reason':'Paid'}
+        self.assertEqual(send(admin,admin_path,renewal,req_id=nonce2).status_code,303)
+        self.assertEqual(send(admin,admin_path,renewal,req_id=nonce2).status_code,303)
+        self.assertEqual(a.get('/').headers.get('location'),'/login')
+        login(a,'alpha','admin'); login(w1,'alpha','worker',password='Replacement-password-2026!')
+        self.assertEqual(w1.get(f'/receipt/{ar}').status_code,200)
+        with app.connect() as c:
+            self.assertEqual(tuple(c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(oid,)).fetchone()),(130500,70000,20000,500))
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM subscription_history WHERE request_id=?',(nonce2,)).fetchone()[0],1)
+        # Automatic expiry uses UTC and blocks even an existing authenticated session.
+        past=(dt.datetime.now(dt.timezone.utc).date()-dt.timedelta(days=1)).isoformat()
+        with app.transaction() as c: c.execute('UPDATE organizations SET subscription_until=? WHERE id=?',(past,oid))
+        self.assertEqual(w1.get('/entry').headers.get('location'),'/login')
+        self.assertEqual(login(a,'alpha','admin',expected=403).status_code,403)
+        self.assertIn('منتهية الاشتراك',admin.get(admin_path).text)
+        self.assertEqual(send(admin,admin_path,{'action':'activate','until':past,'amount':'0','reason':'invalid expired date'}).status_code,400)
+        self.assertEqual(send(admin,admin_path,renewal).status_code,303); login(a,'alpha','admin')
+        self.assertEqual(a.get('/').status_code,200)
+        # Two simultaneous withdrawals cannot both spend the same available cash.
+        login(w1,'alpha','worker',password='Replacement-password-2026!'); login(w2,'alpha','worker2')
+        def withdraw(client):
+            return send(client,'/entry',{'wallet_id':aw,'kind':'cashout','amount':'1000','fee':'0'}).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(withdraw,[w1,w2])),[303,400])
+        with app.connect() as c:
+            self.assertEqual(tuple(c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(oid,)).fetchone()),(30500,170000,20000,500))
+
+    def test_previous_schema_migration(self):
+        # Previous release did not have subscription columns; existing accounts stay active.
+        old=app.DB; old_url=app.DATABASE_URL
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                app.DB=Path(tmp)/'old.sqlite3'; app.DATABASE_URL=''
+                with app.connect() as c:
+                    c.execute('CREATE TABLE organizations(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, created TEXT NOT NULL)')
+                    c.execute("INSERT INTO organizations(code,name,created) VALUES('old','Existing Org','2026-01-01')")
+                app.initdb(); app.initdb()
+                with app.connect() as c:
+                    o=c.execute("SELECT * FROM organizations WHERE code='old'").fetchone()
+                    self.assertEqual(o['status'],'active'); self.assertIsNone(o['subscription_until'])
+            finally: app.DB=old; app.DATABASE_URL=old_url
+
+if __name__=='__main__': unittest.main()

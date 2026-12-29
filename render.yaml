@@ -1,0 +1,15 @@
+services:
+  - type: web
+    name: cashpoint-manager
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /healthz
+    envVars:
+      - key: CASHPOINT_DATABASE_URL
+        sync: false
+      - key: CASHPOINT_SECURE_COOKIE
+        value: '1'
+      - key: CASHPOINT_ALLOW_SIGNUP
+        value: '1'

@@ -1,0 +1,761 @@
+import csv, datetime as dt, hashlib, hmac, html, io, os, re, secrets, sqlite3, sys, time
+from contextlib import contextmanager
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from fastapi import FastAPI, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from db_backend import PostgresConnection, postgres_schema
+
+ROOT=Path(__file__).resolve().parent
+DB=Path(os.getenv('CASHPOINT_DB', str(ROOT/'data'/'cashpoint.sqlite3')))
+DATABASE_URL=os.getenv('CASHPOINT_DATABASE_URL','').strip()
+# Never fall back to an ephemeral local database on Render.
+if os.getenv('RENDER','').lower()=='true' and not DATABASE_URL:
+    raise RuntimeError('CASHPOINT_DATABASE_URL must be configured on Render.')
+SECURE=os.getenv('RENDER','').lower()=='true' or os.getenv('CASHPOINT_SECURE_COOKIE','0')=='1'
+app=FastAPI(title='CashPoint Manager',docs_url=None,redoc_url=None,openapi_url=None)
+app.mount('/static',StaticFiles(directory=ROOT/'static'),name='static')
+
+SCHEMA="""
+CREATE TABLE IF NOT EXISTS organizations(id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, created TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','active','suspended')), subscription_until TEXT, suspension_reason TEXT NOT NULL DEFAULT '');
+CREATE TABLE IF NOT EXISTS platform_admins(id INTEGER PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE, name TEXT NOT NULL, password TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1);
+CREATE TABLE IF NOT EXISTS platform_sessions(token TEXT PRIMARY KEY, admin_id INTEGER NOT NULL REFERENCES platform_admins(id), csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS subscription_history(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), admin_id INTEGER NOT NULL REFERENCES platform_admins(id), action TEXT NOT NULL CHECK(action IN ('activate','suspend')), old_status TEXT NOT NULL, old_until TEXT, new_until TEXT, amount INTEGER NOT NULL DEFAULT 0 CHECK(amount>=0), payment_reference TEXT NOT NULL DEFAULT '', reason TEXT NOT NULL, created TEXT NOT NULL, request_id TEXT NOT NULL UNIQUE);
+CREATE INDEX IF NOT EXISTS subscription_org ON subscription_history(org_id,id);
+CREATE TABLE IF NOT EXISTS points(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, UNIQUE(org_id,name), UNIQUE(org_id,id));
+CREATE TABLE IF NOT EXISTS wallets(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), name TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, UNIQUE(org_id,name), UNIQUE(org_id,id));
+CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), username TEXT NOT NULL COLLATE NOCASE, name TEXT NOT NULL, password TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('owner','worker')), point_id INTEGER, active INTEGER NOT NULL DEFAULT 1, UNIQUE(org_id,username), UNIQUE(org_id,id), FOREIGN KEY(org_id,point_id) REFERENCES points(org_id,id), CHECK((role='owner' AND point_id IS NULL) OR (role='worker' AND point_id IS NOT NULL)));
+CREATE TABLE IF NOT EXISTS sessions(token TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id), csrf TEXT NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS login_attempts(key TEXT PRIMARY KEY, count INTEGER NOT NULL, until INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), point_id INTEGER NOT NULL, name TEXT NOT NULL, phone TEXT NOT NULL DEFAULT '', UNIQUE(org_id,point_id,name,phone), UNIQUE(org_id,point_id,id), FOREIGN KEY(org_id,point_id) REFERENCES points(org_id,id));
+CREATE TABLE IF NOT EXISTS ledger(id INTEGER PRIMARY KEY, org_id INTEGER NOT NULL REFERENCES organizations(id), point_id INTEGER NOT NULL, wallet_id INTEGER, person_id INTEGER, user_id INTEGER NOT NULL, kind TEXT NOT NULL, amount INTEGER NOT NULL CHECK(amount>0), fee INTEGER NOT NULL DEFAULT 0 CHECK(fee>=0), cash INTEGER NOT NULL, float INTEGER NOT NULL, liability INTEGER NOT NULL, revenue INTEGER NOT NULL, reference TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', created TEXT NOT NULL, request_id TEXT NOT NULL, reversal_of INTEGER UNIQUE, UNIQUE(org_id,id), UNIQUE(org_id,request_id), FOREIGN KEY(org_id,point_id) REFERENCES points(org_id,id), FOREIGN KEY(org_id,wallet_id) REFERENCES wallets(org_id,id), FOREIGN KEY(org_id,point_id,person_id) REFERENCES people(org_id,point_id,id), FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id), FOREIGN KEY(org_id,reversal_of) REFERENCES ledger(org_id,id));
+CREATE INDEX IF NOT EXISTS ledger_point ON ledger(org_id,point_id,created);
+CREATE INDEX IF NOT EXISTS ledger_wallet ON ledger(org_id,point_id,wallet_id);
+CREATE INDEX IF NOT EXISTS ledger_person ON ledger(org_id,person_id);
+CREATE INDEX IF NOT EXISTS ledger_worker ON ledger(org_id,user_id,id);
+"""
+
+def connect():
+    if DATABASE_URL: return PostgresConnection(DATABASE_URL)
+    DB.parent.mkdir(parents=True,exist_ok=True)
+    c=sqlite3.connect(DB,timeout=20); c.row_factory=sqlite3.Row
+    c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA busy_timeout=20000')
+    return c
+
+def initdb():
+    if DATABASE_URL:
+        with connect() as c:
+            c.begin_write(); c.execute_schema(postgres_schema(SCHEMA))
+        return
+    with connect() as c:
+        if c.execute("SELECT 1 FROM sqlite_master WHERE name='points'").fetchone() and 'org_id' not in [r['name'] for r in c.execute('PRAGMA table_info(points)')]:
+            raise RuntimeError('Legacy database detected. Back up and use a new database path; automatic migration is not supported.')
+        c.execute('PRAGMA journal_mode=WAL'); c.executescript(SCHEMA)
+        columns={r['name'] for r in c.execute('PRAGMA table_info(organizations)')}
+        if 'status' not in columns:
+            c.execute("ALTER TABLE organizations ADD COLUMN status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('pending','active','suspended'))")
+        if 'subscription_until' not in columns: c.execute('ALTER TABLE organizations ADD COLUMN subscription_until TEXT')
+        if 'suspension_reason' not in columns: c.execute("ALTER TABLE organizations ADD COLUMN suspension_reason TEXT NOT NULL DEFAULT ''")
+
+@contextmanager
+def transaction():
+    c=connect()
+    try:
+        if DATABASE_URL: c.begin_write()
+        else: c.execute('BEGIN IMMEDIATE')
+        yield c; c.commit()
+    except BaseException:
+        c.rollback(); raise
+    finally: c.close()
+
+def enc(s): return html.escape(str(s if s is not None else ''),quote=True)
+def money(v): return f'{Decimal(v or 0)/100:,.2f}'
+def cents(v, allow_zero=False):
+    try:
+        d=Decimal(str(v).strip())
+        if not d.is_finite() or d<0 or d>Decimal('100000000000') or d!=d.quantize(Decimal('.01')) or (d==0 and not allow_zero): raise ValueError
+        return int(d*100)
+    except (InvalidOperation,ValueError,TypeError): raise ValueError('أدخل مبلغاً صحيحاً لا يزيد على منزلتين عشريتين.')
+def val(form,k,maxlen=160,required=True):
+    x=str(form.get(k,'')).strip()
+    if (required and not x) or len(x)>maxlen: raise ValueError('تحقق من البيانات المدخلة.')
+    return x
+
+def password_hash(p):
+    salt=secrets.token_hex(16); digest=hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),600000).hex()
+    return salt+'$'+digest
+
+def verify(p,stored):
+    try:
+        salt,digest=stored.split('$'); got=hashlib.pbkdf2_hmac('sha256',p.encode(),bytes.fromhex(salt),600000).hex()
+        return hmac.compare_digest(got,digest)
+    except (ValueError,TypeError): return False
+
+def now(): return dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+def today(): return dt.datetime.now(dt.timezone.utc).date().isoformat()
+
+def effective_status(o):
+    if o['status']=='active' and o['subscription_until'] and o['subscription_until']<today(): return 'expired'
+    return o['status']
+
+STATUS_LABELS={'pending':'في انتظار التفعيل','active':'نشطة','suspended':'موقوفة','expired':'منتهية الاشتراك'}
+
+def tenant_authorized(c,u):
+    # Checked inside the same write transaction as every protected mutation.
+    row=c.execute('SELECT o.status,o.subscription_until FROM organizations o JOIN users u ON u.org_id=o.id JOIN sessions s ON s.user_id=u.id WHERE o.id=? AND u.id=? AND u.active=1 AND s.token=? AND s.expires>?',(u['org_id'],u['id'],u['token'],int(time.time()))).fetchone()
+    if not row or effective_status(row)!='active': raise ValueError('الاشتراك غير نشط أو انتهت صلاحية الجلسة. تواصل مع مدير المنصة.')
+
+def current(req):
+    token=req.cookies.get('cp_session','')
+    if not token: return None
+    with connect() as c:
+        return c.execute('SELECT u.*,o.name org_name,o.code org_code,o.subscription_until,s.csrf,s.token FROM sessions s JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=u.org_id WHERE s.token=? AND s.expires>? AND u.active=1 AND o.status=\'active\' AND (o.subscription_until IS NULL OR o.subscription_until>=?)',(hashlib.sha256(token.encode()).hexdigest(),int(time.time()),today())).fetchone()
+
+def csrf(u): return f'<input type="hidden" name="csrf" value="{enc(u["csrf"])}"><input type="hidden" name="request_id" value="{secrets.token_urlsafe(24)}">'
+def checked(u,f):
+    if not hmac.compare_digest(str(f.get('csrf','')),u['csrf']): raise ValueError('انتهت صلاحية النموذج. أعد تحميل الصفحة.')
+
+def owner(u): return u and u['role']=='owner'
+def redirect(path='/'): return RedirectResponse(path,status_code=303)
+def select(name,items,placeholder=None):
+    return f'<select name="{name}" required>'+ (f'<option value="">{enc(placeholder)}</option>' if placeholder else '')+''.join(f'<option value="{enc(i)}">{enc(n)}</option>' for i,n in items)+'</select>'
+def field(label,content): return f'<label class="field"><span>{label}</span>{content}</label>'
+def input_(name,placeholder='',type_='text',required=True):
+    return f'<input name="{name}" type="{type_}" placeholder="{enc(placeholder)}"'+(' required' if required else '')+ (' min="0" step="0.01"' if type_=='number' else '')+'>'
+def button(label): return f'<button class="primary" type="submit">{label}</button>'
+def card(title,body,sub=''): return f'<section class="card"><header><h2>{title}</h2>{f"<p>{sub}</p>" if sub else ""}</header>{body}</section>'
+def form(u,action,body,label): return f'<form method="post" action="{action}">{csrf(u)}<div class="form-grid">{body}</div><div class="submit">{button(label)}</div></form>'
+def table(headers,rows):
+    if not rows: return '<div class="empty">لا توجد بيانات مسجلة بعد.</div>'
+    return '<div class="table-wrap"><table><thead><tr>'+''.join(f'<th>{x}</th>' for x in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{x}</td>' for x in r)+'</tr>' for r in rows)+'</tbody></table></div>'
+
+NAV=[('/','الرئيسية','◫'),('/entry','تسجيل معاملة','↔'),('/deposits','الودائع النقدية','▣'),('/ledger','سجل العمليات','≡'),('/management','إدارة النقاط والعمال','⚙'),('/funding','تمويل الصناديق','＋')]
+def page(u,title,body,msg='',status=200):
+    msg_html=f'<div class="notice">{enc(msg)}</div>' if msg else ''
+    if u:
+        platform=u['role']=='platform'
+        nav=[('/platform','إدارة المؤسسات','◫'),('/platform/history','سجل الاشتراكات','≡'),('/platform/account','حسابي','◎')] if platform else (NAV if owner(u) else NAV[1:3]+[('/my-work','عملياتي الخاصة','≡')])+[('/account','حسابي','◎')]
+        home_url='/platform' if platform else '/'; logout_url='/platform/logout' if platform else '/logout'
+        role_label='مدير المنصة' if platform else ('مسؤول المؤسسة' if owner(u) else 'عامل')
+        sidebar='<aside><a class="brand" href="'+home_url+'"><span class="logo">C</span><span>CashPoint<small>إدارة نقاط الخدمات المالية</small></span></a><nav>'+''.join(f'<a href="{p}"><span>{ico}</span>{n}</a>' for p,n,ico in nav)+'</nav><div class="profile"><div class="avatar">'+enc(u['name'][:1])+'</div><div><b>'+enc(u['name'])+'</b><small>'+role_label+'</small></div></div><form method="post" action="'+logout_url+'">'+csrf(u)+'<button class="logout">تسجيل الخروج</button></form></aside>'
+        content=f'<div class="shell">{sidebar}<main><div class="top"><div><div class="eyebrow">{enc(u["org_name"])} · {enc(u["org_code"])}</div><h1>{title}</h1></div><span class="date">{dt.datetime.now(dt.timezone.utc):%Y-%m-%d}</span></div>{msg_html}{body}</main></div>'
+    else: content=f'<main class="login">{msg_html}{body}</main>'
+    return HTMLResponse(f'<!doctype html><html dir="rtl" lang="ar"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} | CashPoint</title><link rel="stylesheet" href="/static/style.css"></head><body>{content}</body></html>',status_code=status,headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','X-Frame-Options':'DENY','Referrer-Policy':'same-origin','Content-Security-Policy':"default-src 'self'; style-src 'self'; img-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"})
+
+def failure(u,msg): return page(u,'لم تكتمل العملية',f'<section class="card"><p>{enc(msg)}</p><a class="secondary" href="/">العودة للرئيسية</a></section>',status=400)
+def forbidden(u): return page(u,'غير مصرح', '<section class="card">ليس لديك صلاحية لهذا الإجراء.</section>',status=403)
+
+def active_points(c,u): return [(r['id'],r['name']) for r in c.execute('SELECT * FROM points WHERE org_id=? AND active=1 ORDER BY name',(u['org_id'],))]
+def active_wallets(c,u): return [(r['id'],r['name']) for r in c.execute('SELECT * FROM wallets WHERE org_id=? AND active=1 ORDER BY name',(u['org_id'],))]
+def point_id(c,u,f):
+    p=int(f.get('point_id',0)) if owner(u) else u['point_id']
+    if not p or not c.execute('SELECT 1 FROM points WHERE id=? AND org_id=? AND active=1',(p,u['org_id'])).fetchone(): raise ValueError('اختر نقطة نشطة.')
+    return p
+
+def point_field(c,u):
+    if owner(u): return field('نقطة الخدمة',select('point_id',active_points(c,u),'اختر النقطة'))
+    r=c.execute('SELECT name FROM points WHERE id=? AND org_id=?',(u['point_id'],u['org_id'])).fetchone()
+    return field('نقطة الخدمة',f'<div class="fixed">{enc(r[0] if r else "غير محددة")}</div>')
+
+KINDS={'cashin':'إيداع في محفظة','cashout':'سحب من محفظة','deposit':'وديعة نقدية باسم شخص','refund':'رد وديعة','cash_add':'تمويل نقدي','cash_remove':'سحب تمويل نقدي','wallet_add':'تمويل المحفظة','wallet_remove':'سحب تمويل المحفظة','cash_to_wallet':'تمويل المحفظة من الصندوق','wallet_to_cash':'استرجاع المحفظة إلى الصندوق','reverse':'عكس عملية'}
+
+def balances(c,org,p,w=None,person=None):
+    cash=c.execute('SELECT COALESCE(SUM(cash),0) FROM ledger WHERE org_id=? AND point_id=?',(org,p)).fetchone()[0]
+    fl=c.execute('SELECT COALESCE(SUM(float),0) FROM ledger WHERE org_id=? AND point_id=? AND wallet_id=?',(org,p,w)).fetchone()[0] if w else 0
+    debt=c.execute('SELECT COALESCE(SUM(liability),0) FROM ledger WHERE org_id=? AND point_id=? AND person_id=?',(org,p,person)).fetchone()[0] if person else 0
+    return cash,fl,debt
+
+def post(c,u,p,kind,amount,fee=0,w=None,person=None,reference='',note='',request_id='',reversal=None):
+    tenant_authorized(c,u)
+    org=u['org_id']
+    if not c.execute('SELECT 1 FROM points WHERE id=? AND org_id=? AND active=1',(p,org)).fetchone(): raise ValueError('النقطة غير صالحة.')
+    if not owner(u) and (p!=u['point_id'] or kind not in ('cashin','cashout','deposit')): raise ValueError('العملية غير مصرح بها.')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{20,100}',request_id): raise ValueError('معرف الطلب غير صالح.')
+    old=c.execute('SELECT id,user_id FROM ledger WHERE org_id=? AND request_id=?',(org,request_id)).fetchone()
+    if old:
+        if old['user_id']!=u['id']: raise ValueError('طلب غير صالح.')
+        return old['id']
+    if kind in ('cashin','cashout','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash'):
+        if not w or not c.execute('SELECT 1 FROM wallets WHERE id=? AND org_id=? AND active=1',(w,org)).fetchone(): raise ValueError('اختر محفظة نشطة.')
+    if kind in ('deposit','refund'):
+        if not person or not c.execute('SELECT 1 FROM people WHERE id=? AND point_id=? AND org_id=?',(person,p,org)).fetchone(): raise ValueError('صاحب الوديعة غير صالح لهذه النقطة.')
+    if kind=='cashin': delta=(amount+fee,-amount,0,fee)
+    elif kind=='cashout':
+        if fee>amount: raise ValueError('العمولة أكبر من مبلغ السحب.')
+        delta=(-amount+fee,amount,0,fee)
+    elif kind=='deposit': delta=(amount,0,amount,0)
+    elif kind=='refund': delta=(-amount,0,-amount,0)
+    elif kind=='cash_add': delta=(amount,0,0,0)
+    elif kind=='cash_remove': delta=(-amount,0,0,0)
+    elif kind=='wallet_add': delta=(0,amount,0,0)
+    elif kind=='wallet_remove': delta=(0,-amount,0,0)
+    elif kind=='cash_to_wallet': delta=(-amount,amount,0,0)
+    elif kind=='wallet_to_cash': delta=(amount,-amount,0,0)
+    elif kind=='reverse' and reversal:
+        delta=tuple(-reversal[k] for k in ('cash','float','liability','revenue'))
+    else: raise ValueError('نوع العملية غير صالح.')
+    cash,fl,debt=balances(c,org,p,w,person)
+    if cash+delta[0]<0 or fl+delta[1]<0 or debt+delta[2]<0: raise ValueError('الرصيد المتاح لا يكفي لإتمام العملية. راجع المالك.')
+    # Deposited cash is earmarked: reserve total outstanding customer liabilities.
+    owed=c.execute('SELECT COALESCE(SUM(liability),0) FROM ledger WHERE org_id=? AND point_id=?',(org,p)).fetchone()[0]
+    if cash+delta[0] < owed+delta[2]: raise ValueError('لا يمكن استخدام الأموال المحجوزة لأصحاب الودائع في هذه العملية.')
+    cur=c.execute('INSERT INTO ledger(org_id,point_id,wallet_id,person_id,user_id,kind,amount,fee,cash,float,liability,revenue,reference,note,created,request_id,reversal_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',(org,p,w,person,u['id'],kind,amount,fee,*delta,reference,note,now(),request_id,reversal['id'] if reversal else None))
+    return cur.fetchone()[0]
+
+@app.get('/healthz')
+def healthz():
+    # Render polls this endpoint. Do not wake the metered Neon database on each poll.
+    # The database schema is checked during startup, and requests use the database normally.
+    return {'status':'ok'}
+
+@app.get('/login')
+def login(req:Request):
+    if current(req): return redirect()
+    token=secrets.token_urlsafe(32)
+    b='<section class="login-card"><div class="brand"><span class="logo">C</span><span>CashPoint Manager<small>إدارة نقاط الخدمات المالية</small></span></div><h1>تسجيل الدخول</h1><p>ادخل بحسابك المخصص للنظام.</p><form method="post" action="/login"><input type="hidden" name="login_csrf" value="'+token+'">'+field('رمز المؤسسة','<input name="org_code" autocomplete="organization" required>')+field('اسم المستخدم','<input name="username" autocomplete="username" required>')+field('كلمة المرور','<input name="password" type="password" autocomplete="current-password" required>')+button('دخول')+'</form><div class="signup-link">مؤسسة جديدة؟ <a href="/signup">إنشاء حساب مؤسسة</a></div></section>'
+    r=page(None,'تسجيل الدخول',b); r.set_cookie('cp_login',token,httponly=True,secure=SECURE,samesite='strict',max_age=600); return r
+
+@app.get('/signup')
+def signup(req:Request):
+    if current(req): return redirect()
+    if os.getenv('CASHPOINT_ALLOW_SIGNUP','1')!='1': return page(None,'التسجيل مغلق','<section class="login-card">التسجيل مغلق مؤقتاً. <a href="/login">الدخول</a></section>',status=403)
+    token=secrets.token_urlsafe(32)
+    b='<section class="login-card"><div class="brand"><span class="logo">C</span><span>CashPoint Manager</span></div><h1>إنشاء حساب مؤسسة</h1><p>سجل مؤسستك ليكون لها نظام مستقل ونقاط وعمال خاصون بها.</p><form method="post" action="/signup"><input type="hidden" name="signup_csrf" value="'+token+'">'+field('اسم المؤسسة',input_('org_name','مثلاً: مؤسسة الأمانة'))+field('رمز المؤسسة (حروف لاتينية وأرقام)',input_('org_code','amana'))+field('اسم المالك',input_('name'))+field('اسم المستخدم',input_('username','admin'))+field('كلمة المرور (12 حرفاً على الأقل)',input_('password',type_='password'))+field('تأكيد كلمة المرور',input_('confirm',type_='password'))+button('إنشاء المؤسسة')+'</form><div class="signup-link"><a href="/login">لديك حساب؟ تسجيل الدخول</a></div></section>'
+    r=page(None,'تسجيل مؤسسة',b); r.set_cookie('cp_signup',token,httponly=True,secure=SECURE,samesite='strict',max_age=600); return r
+
+@app.post('/signup')
+async def signup_post(req:Request):
+    if current(req): return redirect()
+    if os.getenv('CASHPOINT_ALLOW_SIGNUP','1')!='1': return forbidden(None)
+    f=await req.form(); token=req.cookies.get('cp_signup','')
+    if not token or not hmac.compare_digest(token,str(f.get('signup_csrf',''))): return redirect('/signup')
+    try:
+        name=val(f,'name',100); org_name=val(f,'org_name',100); code=val(f,'org_code',50).lower(); username=val(f,'username',60); pw=val(f,'password',256)
+        if not re.fullmatch(r'[a-z0-9][a-z0-9_-]{2,49}',code) or not re.fullmatch(r'[A-Za-z0-9_.-]{3,60}',username): raise ValueError('رمز المؤسسة واسم المستخدم من 3 أحرف لاتينية أو أرقام على الأقل.')
+        if len(pw)<12 or pw!=str(f.get('confirm','')): raise ValueError('كلمتا المرور غير متطابقتين أو أقل من 12 حرفاً.')
+        key='signup:'+(req.client.host if req.client else 'unknown'); t=int(time.time())
+        with transaction() as c:
+            a=c.execute('SELECT * FROM login_attempts WHERE key=?',(key,)).fetchone()
+            if a and a['until']>t and a['count']>=5: return page(None,'التسجيل مؤجل','<section class="login-card">حاول مرة أخرى بعد ساعة.</section>',status=429)
+            count=a['count']+1 if a and a['until']>t else 1; until=a['until'] if a and a['until']>t else t+3600
+            c.execute('INSERT INTO login_attempts VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,until=excluded.until',(key,count,until))
+            org=c.execute('INSERT INTO organizations(code,name,created,status) VALUES(?,?,?,?) RETURNING id',(code,org_name,now(),'pending')).fetchone()[0]
+            c.execute("INSERT INTO users(org_id,username,name,password,role) VALUES(?,?,?,?,'owner')",(org,username,name,password_hash(pw)))
+            c.executemany('INSERT INTO wallets(org_id,name) VALUES(?,?)',[(org,n) for n in ('Bankily','Masrivi','Sedad')])
+            c.execute('INSERT INTO points(org_id,name) VALUES(?,?)',(org,'النقطة الرئيسية'))
+        r=page(None,'تم إنشاء المؤسسة',f'<section class="login-card"><div class="ok">✓</div><h1>تم إنشاء مؤسستك</h1><p>رمز المؤسسة: <b>{enc(code)}</b></p><p>الحساب في انتظار تفعيل الاشتراك من مدير المنصة. تواصل معه بعد الدفع. بعد التفعيل يمكنك إنشاء حسابات عمالك.</p><a class="secondary" href="/login">تسجيل الدخول</a></section>'); r.delete_cookie('cp_signup'); return r
+    except (ValueError,sqlite3.IntegrityError) as e:
+        msg=str(e) if isinstance(e,ValueError) else 'رمز المؤسسة مستخدم. اختر رمزاً آخر.'
+        return page(None,'تعذر التسجيل',f'<section class="login-card"><p>{enc(msg)}</p><a class="secondary" href="/signup">العودة للتسجيل</a></section>',status=400)
+
+@app.post('/login')
+async def login_post(req:Request):
+    f=await req.form(); token=req.cookies.get('cp_login','')
+    if not token or not hmac.compare_digest(token,str(f.get('login_csrf',''))): return redirect('/login')
+    org_code=str(f.get('org_code',''))[:60].strip(); username=str(f.get('username',''))[:100].strip(); password=str(f.get('password',''))[:1024]
+    key='ip:'+ (req.client.host if req.client else 'unknown'); t=int(time.time())
+    with transaction() as c:
+        a=c.execute('SELECT * FROM login_attempts WHERE key=?',(key,)).fetchone()
+        if a and a['until']>t and a['count']>=10: return page(None,'الدخول محظور مؤقتاً','<section class="login-card">حاول بعد 15 دقيقة.</section>',status=429)
+        u=c.execute('SELECT u.*,o.status,o.subscription_until FROM users u JOIN organizations o ON o.id=u.org_id WHERE LOWER(o.code)=LOWER(?) AND LOWER(u.username)=LOWER(?) AND u.active=1',(org_code,username)).fetchone()
+        ok=verify(password,u['password'] if u else '0'*32+'$'+'0'*64)
+        if not u or not ok:
+            count=a['count']+1 if a and a['until']>t else 1; until=a['until'] if a and a['until']>t else t+900
+            c.execute('INSERT INTO login_attempts VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,until=excluded.until',(key,count,until))
+            return page(None,'تعذر الدخول','<section class="login-card"><h2>بيانات الدخول غير صحيحة</h2><a class="secondary" href="/login">حاول مجدداً</a></section>',status=401)
+        c.execute('DELETE FROM login_attempts WHERE key=?',(key,))
+        state=effective_status(u)
+        if state!='active':
+            return page(None,'الاشتراك غير نشط',f'<section class="login-card"><h2>{STATUS_LABELS[state]}</h2><p>حساب المؤسسة وجميع عمالها غير متاح حالياً. تواصل مع مدير المنصة لتفعيل الاشتراك. البيانات محفوظة.</p><a class="secondary" href="/login">العودة لتسجيل الدخول</a></section>',status=403)
+        c.execute('DELETE FROM sessions WHERE expires<?',(t,))
+        raw=secrets.token_urlsafe(32); c.execute('INSERT INTO sessions VALUES(?,?,?,?)',(hashlib.sha256(raw.encode()).hexdigest(),u['id'],secrets.token_urlsafe(32),t+12*3600))
+    r=redirect(); r.set_cookie('cp_session',raw,httponly=True,secure=SECURE,samesite='strict',max_age=12*3600); r.delete_cookie('cp_login'); return r
+
+@app.post('/logout')
+async def logout(req:Request):
+    u=current(req)
+    if u:
+        try: checked(u,await req.form())
+        except ValueError: return forbidden(u)
+        with transaction() as c: c.execute('DELETE FROM sessions WHERE token=?',(u['token'],))
+    r=redirect('/login'); r.delete_cookie('cp_session'); return r
+
+@app.get('/')
+def home(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    if not owner(u): return redirect('/entry')
+    with connect() as c:
+        total=c.execute('SELECT COALESCE(SUM(cash),0) cash,COALESCE(SUM(float),0) float,COALESCE(SUM(liability),0) liability,COALESCE(SUM(revenue),0) revenue FROM ledger WHERE org_id=?',(u['org_id'],)).fetchone()
+        today=c.execute("SELECT COUNT(*) n,COALESCE(SUM(revenue),0) rev FROM ledger WHERE org_id=? AND substr(created,1,10)=?",(u['org_id'],now()[:10])).fetchone()
+        cards=[('السيولة النقدية',total['cash'],'صناديق جميع النقاط','cash'),('رصيد المحافظ',total['float'],'جميع المحافظ الإلكترونية','wallet'),('الودائع المستحقة',total['liability'],'أموال محفوظة لأصحابها','deposit'),('السيولة المتاحة',total['cash']-total['liability'],'بعد استبعاد الودائع','available'),('عمولات اليوم',today['rev'],'العمولات النقدية المسجلة','cash'),('إجمالي العمولات',total['revenue'],'منذ بدء التسجيل','wallet')]
+        b='<div class="metrics">'+''.join(f'<div class="metric {cls}"><span>{label}</span><strong>{money(v)} <small>MRU</small></strong><p>{sub}</p></div>' for label,v,sub,cls in cards)+'</div>'
+        points=c.execute('SELECT p.name,COALESCE(SUM(l.cash),0) cash,COALESCE(SUM(l.float),0) float,COALESCE(SUM(l.liability),0) liability,COALESCE(SUM(l.revenue),0) revenue FROM points p LEFT JOIN ledger l ON p.id=l.point_id AND l.org_id=p.org_id WHERE p.org_id=? GROUP BY p.id ORDER BY p.name',(u['org_id'],)).fetchall()
+        b+=card('حسابات نقاط الخدمة',table(['النقطة','النقد','المحافظ','الودائع','المتاح نقداً','العمولات'],[[enc(r['name']),money(r['cash']),money(r['float']),money(r['liability']),money(r['cash']-r['liability']),money(r['revenue'])] for r in points]))
+        wallets=c.execute('SELECT p.name point,w.name wallet,COALESCE(SUM(l.float),0) balance FROM points p JOIN wallets w ON w.org_id=p.org_id LEFT JOIN ledger l ON l.point_id=p.id AND l.wallet_id=w.id AND l.org_id=p.org_id WHERE p.org_id=? GROUP BY p.id,w.id ORDER BY p.name,w.name',(u['org_id'],)).fetchall()
+        b+=card('أرصدة المحافظ حسب النقطة',table(['النقطة','المحفظة','الرصيد MRU'],[[enc(r['point']),enc(r['wallet']),money(r['balance'])] for r in wallets]))
+        b+=f'<div class="footnote">عمليات اليوم: {today["n"]} · تاريخ النظام: UTC · العمولات ليست صافي الربح.</div>'
+    expiry=u['subscription_until']
+    if expiry: b='<div class="notice">الاشتراك نشط حتى '+enc(expiry)+' (شامل هذا اليوم).</div>'+b
+    return page(u,'نظرة عامة',b)
+
+@app.get('/entry')
+def entry(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    with connect() as c:
+        b=point_field(c,u)+field('نوع المحفظة',select('wallet_id',active_wallets(c,u),'اختر المحفظة'))+field('نوع العملية',select('kind',[('cashin','إيداع في محفظة العميل'),('cashout','سحب من محفظة العميل')]))+field('المبلغ MRU',input_('amount','0.00','number'))+field('العمولة النقدية MRU', '<input type="number" name="fee" value="0" min="0" step="0.01" required>')+field('مرجع العملية / رقم الهاتف',input_('reference','اختياري',required=False))+field('ملاحظة',input_('note','اختياري',required=False))
+        b=card('معاملة محفظة إلكترونية',form(u,'/entry',b,'حفظ المعاملة'),'الإيداع: يزيد الصندوق وينقص رصيد المحفظة. السحب: العكس. تسجل العمولة النقدية المقبوضة فقط.')
+        if not owner(u):
+            rows=c.execute('SELECT id,kind,amount,fee,created FROM ledger WHERE org_id=? AND user_id=? AND kind IN (\'cashin\',\'cashout\') ORDER BY id DESC LIMIT 5',(u['org_id'],u['id'])).fetchall()
+            b+=card('آخر معاملاتك',table(['الرقم','النوع','المبلغ','العمولة','التاريخ UTC'],[[r['id'],KINDS[r['kind']],money(r['amount']),money(r['fee']),r['created']] for r in rows]))
+    return page(u,'إدخال المعاملات',b,req.query_params.get('msg',''))
+
+@app.post('/entry')
+async def entry_post(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); kind=val(f,'kind');
+        if kind not in ('cashin','cashout'): raise ValueError('العملية غير مصرح بها.')
+        with transaction() as c:
+            p=point_id(c,u,f); n=post(c,u,p,kind,cents(f.get('amount')),cents(f.get('fee'),True),int(f.get('wallet_id',0)),reference=val(f,'reference',120,False),note=val(f,'note',250,False),request_id=val(f,'request_id'))
+        return redirect('/receipt/'+str(n))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر تسجيل العملية.')
+
+@app.get('/deposits')
+def deposits(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    with connect() as c:
+        b=point_field(c,u)+field('الاسم الكامل لصاحب الوديعة',input_('name','الاسم كما هو في السجل'))+field('رقم الهاتف / معرف العميل',input_('phone','اختياري لكن يفضل لتفادي تشابه الأسماء',required=False))+field('المبلغ النقدي MRU',input_('amount','0.00','number'))+field('رقم مرجع أو ملاحظة',input_('note','اختياري',required=False))
+        body=card('استلام وديعة نقدية باسم شخص',form(u,'/deposits',b,'تسجيل الوديعة'),'الوديعة التزام لصاحبها وليست إيراداً للمحل.')
+        if owner(u):
+            persons=c.execute('SELECT a.id,a.name,a.phone,p.name point,COALESCE(SUM(l.liability),0) balance FROM people a JOIN points p ON p.id=a.point_id LEFT JOIN ledger l ON l.person_id=a.id AND l.org_id=a.org_id WHERE a.org_id=? GROUP BY a.id,p.id ORDER BY a.name,p.name',(u['org_id'],)).fetchall()
+            body+=card('أرصدة أصحاب الودائع',table(['الاسم','الهاتف/المعرف','النقطة','الرصيد المستحق','كشف الحساب'],[[enc(r['name']),enc(r['phone']),enc(r['point']),money(r['balance']),f'<a href="/person/{r["id"]}">عرض</a>'] for r in persons]))
+            body+=card('رد وديعة لصاحبها',form(u,'/refund',field('حساب صاحب الوديعة',select('person_id',[(r['id'],f'{r["name"]} — {r["phone"] or "بدون معرف"} — {r["point"]} — {money(r["balance"])}') for r in persons if r['balance']>0],'اختر صاحب الوديعة'))+field('المبلغ MRU',input_('amount','0.00','number'))+field('مرجع الرد / السبب',input_('note','مرجع إثبات الرد')),'رد الوديعة'),'هذه الصلاحية للمالك فقط.')
+    return page(u,'الودائع النقدية',body)
+
+@app.post('/deposits')
+async def deposit_post(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); name=' '.join(val(f,'name',120).split()); phone=val(f,'phone',60,False); amount=cents(f.get('amount'))
+        with transaction() as c:
+            tenant_authorized(c,u); p=point_id(c,u,f); rid=val(f,'request_id'); existing=c.execute('SELECT id,user_id FROM ledger WHERE org_id=? AND request_id=?',(u['org_id'],rid)).fetchone()
+            if existing:
+                if existing['user_id']!=u['id']: raise ValueError('طلب غير صالح.')
+                n=existing['id']
+            else:
+                c.execute('INSERT INTO people(org_id,point_id,name,phone) VALUES(?,?,?,?) ON CONFLICT(org_id,point_id,name,phone) DO NOTHING',(u['org_id'],p,name,phone)); person=c.execute('SELECT id FROM people WHERE org_id=? AND point_id=? AND name=? AND phone=?',(u['org_id'],p,name,phone)).fetchone()[0]
+                n=post(c,u,p,'deposit',amount,person=person,note=val(f,'note',250,False),request_id=rid)
+        return redirect('/receipt/'+str(n))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر تسجيل الوديعة.')
+
+@app.post('/refund')
+async def refund(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); person=int(f.get('person_id',0))
+        with transaction() as c:
+            a=c.execute('SELECT * FROM people WHERE id=? AND org_id=?',(person,u['org_id'])).fetchone()
+            if not a: raise ValueError('الحساب غير موجود.')
+            n=post(c,u,a['point_id'],'refund',cents(f.get('amount')),person=person,note=val(f,'note',250),request_id=val(f,'request_id'))
+        return redirect('/receipt/'+str(n))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر الرد.')
+
+@app.get('/person/{pid}')
+def person_view(req:Request,pid:int):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    with connect() as c:
+        p=c.execute('SELECT a.*,p.name point FROM people a JOIN points p ON p.id=a.point_id WHERE a.id=? AND a.org_id=?',(pid,u['org_id'])).fetchone()
+        if not p: return failure(u,'الحساب غير موجود.')
+        rows=c.execute('SELECT * FROM ledger WHERE org_id=? AND person_id=? ORDER BY id DESC',(u['org_id'],pid)).fetchall()
+        b=card(enc(p['name']),f'<div class="balance">{money(sum(r["liability"] for r in rows))} MRU</div><p>{enc(p["point"])} · {enc(p["phone"])}</p>')+card('كشف حساب الوديعة',table(['رقم','العملية','المبلغ','تغير الالتزام','التاريخ','ملاحظة'],[[r['id'],KINDS.get(r['kind'],r['kind']),money(r['amount']),money(r['liability']),r['created'],enc(r['note'])] for r in rows]))
+    return page(u,'حساب صاحب الوديعة',b)
+
+@app.get('/my-work')
+def my_work(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    try: pg=max(1,min(1000000,int(req.query_params.get('page','1'))))
+    except ValueError: pg=1
+    with connect() as c:
+        total=c.execute('SELECT COUNT(*) FROM ledger WHERE org_id=? AND user_id=?',(u['org_id'],u['id'])).fetchone()[0]
+        maxpg=max(1,(total+49)//50); pg=min(pg,maxpg)
+        rows=c.execute('SELECT l.*,w.name wallet,a.name person FROM ledger l LEFT JOIN wallets w ON w.id=l.wallet_id AND w.org_id=l.org_id LEFT JOIN people a ON a.id=l.person_id AND a.org_id=l.org_id WHERE l.org_id=? AND l.user_id=? ORDER BY l.id DESC LIMIT 50 OFFSET ?',(u['org_id'],u['id'],(pg-1)*50)).fetchall()
+        links='<div class="actions">'+(f'<a class="secondary" href="/my-work?page={pg-1}">السابق</a>' if pg>1 else '')+f'<span class="muted">صفحة {pg} من {maxpg} · {total} عملية</span>'+(f'<a class="secondary" href="/my-work?page={pg+1}">التالي</a>' if pg<maxpg else '')+'</div>'
+        body=card('عملياتي المسجلة',table(['الرقم','التاريخ UTC','النوع','المحفظة / صاحب الوديعة','المبلغ','العمولة'],[[f'<a href="/receipt/{r["id"]}">#{r["id"]}</a>',enc(r['created']),KINDS[r['kind']],enc(r['wallet'] or r['person'] or '—'),money(r['amount']),money(r['fee'])] for r in rows])+links,'السجل الخاص بحسابك فقط.')
+    return page(u,'عملياتي الخاصة',body)
+
+@app.get('/account')
+def account(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    b=card('بيانات الحساب',table(['البيان','القيمة'],[['المؤسسة',enc(u['org_name'])],['رمز المؤسسة',enc(u['org_code'])],['المستخدم',enc(u['username'])],['الاسم',enc(u['name'])]]))
+    b+=card('تغيير كلمة المرور',form(u,'/account',field('كلمة المرور الحالية',input_('current_password',type_='password'))+field('كلمة المرور الجديدة (12 حرفاً على الأقل)',input_('password',type_='password'))+field('تأكيد كلمة المرور',input_('confirm',type_='password')),'حفظ وتسجيل الخروج'))
+    return page(u,'حسابي',b)
+
+@app.post('/account')
+async def account_post(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); pw=val(f,'password',256)
+        if len(pw)<12 or pw!=str(f.get('confirm','')): raise ValueError('كلمتا المرور غير متطابقتين أو أقل من 12 حرفاً.')
+        if not verify(str(f.get('current_password',''))[:1024],u['password']): raise ValueError('كلمة المرور الحالية غير صحيحة.')
+        with transaction() as c:
+            tenant_authorized(c,u)
+            c.execute('UPDATE users SET password=? WHERE id=? AND org_id=?',(password_hash(pw),u['id'],u['org_id'])); c.execute('DELETE FROM sessions WHERE user_id=?',(u['id'],))
+        r=redirect('/login'); r.delete_cookie('cp_session'); return r
+    except ValueError as e: return failure(u,str(e))
+
+@app.get('/receipt/{rid}')
+def receipt(req:Request,rid:int):
+    u=current(req)
+    if not u: return redirect('/login')
+    with connect() as c:
+        r=c.execute('SELECT l.*,p.name point,w.name wallet,a.name person,u.name worker FROM ledger l JOIN points p ON p.id=l.point_id JOIN users u ON u.id=l.user_id LEFT JOIN wallets w ON w.id=l.wallet_id LEFT JOIN people a ON a.id=l.person_id WHERE l.id=? AND l.org_id=?',(rid,u['org_id'])).fetchone()
+        if not r or (not owner(u) and r['user_id']!=u['id']): return forbidden(u)
+        b='<div class="receipt"><div class="ok">✓</div><h2>تم تسجيل العملية</h2><div class="receipt-number">#'+str(rid)+'</div><div class="balance">'+money(r['amount'])+' MRU</div>'+table(['البيان','القيمة'],[['نوع العملية',KINDS[r['kind']]],['النقطة',enc(r['point'])],['المحفظة',enc(r['wallet'] or '—')],['صاحب الوديعة',enc(r['person'] or '—')],['تغير العمولة',money(r['revenue'])],['التاريخ UTC',enc(r['created'])],['الموظف',enc(r['worker'])],['المرجع',enc(r['reference'])],['الملاحظة',enc(r['note'])]])+'<div class="actions"><a class="secondary" href="/entry">معاملة جديدة</a><a class="secondary" href="/deposits">وديعة جديدة</a></div></div>'
+    return page(u,'إيصال داخلي',card('إيصال تسجيل داخلي',b,'هذا إثبات تسجيل داخل النظام وليس إيصالاً صادراً عن مزود المحفظة.'))
+
+@app.get('/funding')
+def funding(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    with connect() as c:
+        b=point_field(c,u)+field('نوع التمويل',select('kind',[(k,KINDS[k]) for k in ('cash_add','cash_remove','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash')]))+field('المحفظة (للعمليات الإلكترونية)', '<select name="wallet_id"><option value="">غير مطلوبة للصندوق النقدي</option>'+''.join(f'<option value="{i}">{enc(n)}</option>' for i,n in active_wallets(c,u))+'</select>')+field('المبلغ MRU',input_('amount','0.00','number'))+field('السبب / المرجع',input_('note','رصيد افتتاحي أو تسوية موثقة'))
+        return page(u,'تمويل الصناديق والمحافظ',card('تسجيل رصيد أو حركة تمويل',form(u,'/funding',b,'تسجيل التمويل'),'استخدم التمويل لإدخال الأرصدة الافتتاحية. التمويل ليس إيراداً، والنقل بين الصندوق والمحفظة لا يغير إجمالي السيولة.'))
+
+@app.post('/funding')
+async def funding_post(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); kind=val(f,'kind')
+        if kind not in ('cash_add','cash_remove','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash'): raise ValueError('نوع التمويل غير صالح.')
+        w=int(f['wallet_id']) if f.get('wallet_id') and kind not in ('cash_add','cash_remove') else None
+        with transaction() as c:
+            n=post(c,u,point_id(c,u,f),kind,cents(f.get('amount')),w=w,note=val(f,'note',250),request_id=val(f,'request_id'))
+        return redirect('/receipt/'+str(n))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر تسجيل التمويل.')
+
+@app.get('/management')
+def management(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    with connect() as c:
+        b='<div class="two">'+card('إضافة نقطة خدمة',form(u,'/management', '<input type="hidden" name="action" value="point">'+field('اسم النقطة',input_('name','مثلاً: تسلم زينه')),'إضافة النقطة'))+card('إضافة نوع محفظة',form(u,'/management','<input type="hidden" name="action" value="wallet">'+field('اسم المحفظة',input_('name','اسم الخدمة')),'إضافة المحفظة'))+'</div>'
+        b+=card('إنشاء حساب عامل',form(u,'/management','<input type="hidden" name="action" value="worker">'+field('الاسم الكامل',input_('name'))+field('اسم المستخدم',input_('username'))+field('كلمة المرور (12 حرفاً على الأقل)',input_('password',type_='password'))+field('النقطة',select('point_id',active_points(c,u),'اختر النقطة')),'إنشاء الحساب'))
+        users=c.execute('SELECT u.id,u.name,u.username,u.active,p.name point FROM users u LEFT JOIN points p ON p.id=u.point_id WHERE u.org_id=? AND role=\'worker\' ORDER BY u.name',(u['org_id'],)).fetchall()
+        rows=[]
+        for r in users:
+            toggle=f'<form method="post" action="/management" class="inline">{csrf(u)}<input type="hidden" name="action" value="toggle"><input type="hidden" name="user_id" value="{r["id"]}"><button class="secondary">'+('تعطيل' if r['active'] else 'تفعيل')+'</button></form>'
+            rows.append([enc(r['name']),enc(r['username']),enc(r['point']),('نشط' if r['active'] else 'معطل'),toggle])
+        b+=card('حسابات العمال',table(['الاسم','المستخدم','النقطة','الحالة','الإجراء'],rows))
+        b+=card('إعادة تعيين كلمة مرور العامل',form(u,'/management','<input type="hidden" name="action" value="reset">'+field('العامل',select('user_id',[(r['id'],r['name']+' — '+r['username']) for r in users],'اختر العامل'))+field('كلمة المرور الجديدة (12 حرفاً على الأقل)',input_('password',type_='password')),'تغيير كلمة المرور'))
+        b+=card('النقاط والمحافظ المسجلة','<div class="two">'+table(['النقطة'],[[enc(n)] for _,n in active_points(c,u)])+table(['المحفظة'],[[enc(n)] for _,n in active_wallets(c,u)])+'</div>')
+    return page(u,'الإدارة',b,req.query_params.get('msg',''))
+
+@app.post('/management')
+async def manage_post(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); action=val(f,'action')
+        with transaction() as c:
+            tenant_authorized(c,u)
+            if action=='point': c.execute('INSERT INTO points(org_id,name) VALUES(?,?)',(u['org_id'],val(f,'name',100)))
+            elif action=='wallet': c.execute('INSERT INTO wallets(org_id,name) VALUES(?,?)',(u['org_id'],val(f,'name',100)))
+            elif action=='worker':
+                username=val(f,'username',60); pw=val(f,'password',256)
+                if not re.fullmatch(r'[A-Za-z0-9_.-]{3,60}',username) or len(pw)<12: raise ValueError('اسم المستخدم باللاتينية وكلمة المرور 12 حرفاً على الأقل.')
+                p=point_id(c,u,f); c.execute('INSERT INTO users(org_id,username,name,password,role,point_id) VALUES(?,?,?,?,?,?)',(u['org_id'],username,val(f,'name',100),password_hash(pw),'worker',p))
+            elif action in ('toggle','reset'):
+                uid=int(f.get('user_id',0)); r=c.execute('SELECT * FROM users WHERE id=? AND org_id=? AND role=\'worker\'',(uid,u['org_id'])).fetchone()
+                if not r: raise ValueError('العامل غير موجود.')
+                if action=='toggle': c.execute('UPDATE users SET active=1-active WHERE id=?',(uid,))
+                else:
+                    pw=val(f,'password',256)
+                    if len(pw)<12: raise ValueError('كلمة المرور 12 حرفاً على الأقل.')
+                    c.execute('UPDATE users SET password=? WHERE id=?',(password_hash(pw),uid))
+                c.execute('DELETE FROM sessions WHERE user_id=?',(uid,))
+            else: raise ValueError('الإجراء غير صالح.')
+        return redirect('/management')
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'القيمة موجودة مسبقاً أو غير صالحة.')
+
+def get_ledger(c,u,params,limit=None):
+    sql='SELECT l.*,p.name point,w.name wallet,a.name person,u.name worker,(SELECT id FROM ledger WHERE reversal_of=l.id) reversed_by FROM ledger l JOIN points p ON p.id=l.point_id JOIN users u ON u.id=l.user_id LEFT JOIN wallets w ON w.id=l.wallet_id LEFT JOIN people a ON a.id=l.person_id WHERE l.org_id=?'; args=[u['org_id']]
+    for key,col in [('point','l.point_id'),('wallet','l.wallet_id'),('worker','l.user_id')]:
+        if params.get(key): sql+=' AND '+col+'=?'; args.append(int(params[key]))
+    for key,op in [('from','>='),('to','<=')]:
+        if params.get(key):
+            d=dt.date.fromisoformat(params[key]); sql+=' AND substr(l.created,1,10)'+op+'?'; args.append(str(d))
+    sql+=' ORDER BY l.id DESC'
+    if limit: sql+=' LIMIT ?';args.append(limit)
+    return c.execute(sql,args).fetchall()
+
+def filter_select(name,items,cur): return '<select name="'+name+'"><option value="">الكل</option>'+''.join(f'<option value="{i}"'+(' selected' if str(i)==str(cur) else '')+f'>{enc(n)}</option>' for i,n in items)+'</select>'
+
+@app.get('/ledger')
+def ledger(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    q=req.query_params
+    try:
+        with connect() as c:
+            workers=[(r['id'],r['name']) for r in c.execute('SELECT id,name FROM users WHERE org_id=? ORDER BY name',(u['org_id'],))]
+            filters='<form method="get" action="/ledger"><div class="form-grid">'+field('النقطة',filter_select('point',active_points(c,u),q.get('point')))+field('المحفظة',filter_select('wallet',active_wallets(c,u),q.get('wallet')))+field('المستخدم',filter_select('worker',workers,q.get('worker')))+field('من تاريخ',f'<input name="from" type="date" value="{enc(q.get("from",""))}">')+field('إلى تاريخ',f'<input name="to" type="date" value="{enc(q.get("to",""))}">')+'</div><div class="submit">'+button('تصفية')+'</div></form>'
+            rows=get_ledger(c,u,q,500)
+            rr=[]
+            for r in rows:
+                link=f'<a href="/receipt/{r["id"]}">#{r["id"]}</a>'
+                rev='معكوسة' if r['reversed_by'] else ('عكس #'+str(r['reversal_of']) if r['reversal_of'] else f'<a class="danger-link" href="/reverse/{r["id"]}">تصحيح</a>')
+                rr.append([link,enc(r['created']),enc(r['point']),enc(r['worker']),KINDS[r['kind']],enc(r['wallet'] or r['person'] or '—'),money(r['amount']),money(r['revenue']),money(r['cash']),money(r['float']),money(r['liability']),rev])
+            from urllib.parse import urlencode
+            b=card('تصفية السجل',filters)+card('سجل الحركات المالية',f'<div class="actions"><a class="secondary" href="/export?{enc(urlencode(list(q.multi_items())))}">تصدير CSV إلى Excel</a><span class="muted">عرض آخر 500 نتيجة · التصدير يشمل جميع النتائج</span></div>'+table(['الرقم','التاريخ UTC','النقطة','المستخدم','النوع','المحفظة / الشخص','المبلغ','تغير العمولة','تغير النقد','تغير المحفظة','تغير الالتزام','التصحيح'],rr))
+        return page(u,'سجل العمليات',b)
+    except ValueError: return failure(u,'فلتر غير صالح.')
+
+def csv_safe(x):
+    x=str(x or '')
+    return "'"+x if x.lstrip().startswith(('=','+','-','@')) else x
+
+@app.get('/export')
+def export(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    try:
+        with connect() as c: rows=get_ledger(c,u,req.query_params)
+    except ValueError: return failure(u,'فلتر غير صالح.')
+    out=io.StringIO(); w=csv.writer(out); w.writerow(['ID','UTC','Point','Worker','Type','Wallet','Person','Amount_MRU','Original_fee_cash_MRU','Cash_delta','Wallet_delta','Liability_delta','Commission_delta','Reference','Note','Reversal_of'])
+    for r in rows:
+        w.writerow([r['id'],r['created'],csv_safe(r['point']),csv_safe(r['worker']),r['kind'],csv_safe(r['wallet']),csv_safe(r['person']),str(Decimal(r['amount'])/100),str(Decimal(r['fee'])/100),str(Decimal(r['cash'])/100),str(Decimal(r['float'])/100),str(Decimal(r['liability'])/100),str(Decimal(r['revenue'])/100),csv_safe(r['reference']),csv_safe(r['note']),r['reversal_of'] or ''])
+    return StreamingResponse(iter([out.getvalue().encode('utf-8-sig')]),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':'attachment; filename=cashpoint_ledger.csv','Cache-Control':'no-store'})
+
+@app.get('/reverse/{rid}')
+def reverse_form(req:Request,rid:int):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    with connect() as c:
+        r=c.execute('SELECT * FROM ledger WHERE id=? AND org_id=?',(rid,u['org_id'])).fetchone()
+        if not r or r['reversal_of'] or c.execute('SELECT 1 FROM ledger WHERE reversal_of=? AND org_id=?',(rid,u['org_id'])).fetchone(): return failure(u,'لا يمكن تصحيح هذه العملية.')
+        b=card('تصحيح عملية مسجلة',f'<p>العملية #{rid} — {KINDS[r["kind"]]} — {money(r["amount"])} MRU. سيُضاف قيد عكسي دون حذف القيد الأصلي، بشرط توفر الأرصدة.</p>'+form(u,f'/reverse/{rid}',field('سبب التصحيح',input_('note','اكتب السبب')),'تأكيد القيد العكسي'))
+    return page(u,'تصحيح عملية',b)
+
+@app.post('/reverse/{rid}')
+async def reverse_post(req:Request,rid:int):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f)
+        with transaction() as c:
+            r=c.execute('SELECT * FROM ledger WHERE id=? AND org_id=?',(rid,u['org_id'])).fetchone()
+            if not r or r['reversal_of'] or c.execute('SELECT 1 FROM ledger WHERE reversal_of=? AND org_id=?',(rid,u['org_id'])).fetchone(): raise ValueError('العملية غير قابلة للعكس.')
+            n=post(c,u,r['point_id'],'reverse',r['amount'],r['fee'],r['wallet_id'],r['person_id'],note=val(f,'note',250),request_id=val(f,'request_id'),reversal=r)
+        return redirect('/receipt/'+str(n))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر عكس العملية.')
+
+# Platform administration: separate identity, cookies, sessions and authorization.
+def platform_current(req):
+    raw=req.cookies.get('cp_platform_session','')
+    if not raw: return None
+    with connect() as c:
+        return c.execute("SELECT a.*, 'platform' AS role, 'CashPoint Manager' AS org_name, 'إدارة الاشتراكات' AS org_code, s.csrf,s.token FROM platform_sessions s JOIN platform_admins a ON a.id=s.admin_id WHERE s.token=? AND s.expires>? AND a.active=1",(hashlib.sha256(raw.encode()).hexdigest(),int(time.time()))).fetchone()
+
+def platform_authorized(c,u):
+    if not c.execute('SELECT 1 FROM platform_sessions s JOIN platform_admins a ON a.id=s.admin_id WHERE s.token=? AND s.admin_id=? AND s.expires>? AND a.active=1',(u['token'],u['id'],int(time.time()))).fetchone(): raise ValueError('انتهت جلسة مدير المنصة.')
+
+def platform_error(u,msg,status=400):
+    return page(u,'تعذر تنفيذ الإجراء',f'<section class="card"><p>{enc(msg)}</p><a class="secondary" href="/platform">العودة إلى المؤسسات</a></section>',status=status)
+
+def status_badge(o):
+    state=effective_status(o)
+    return f'<span class="status-badge {state}">{STATUS_LABELS[state]}</span>'
+
+@app.get('/platform/login')
+def platform_login(req:Request):
+    if platform_current(req): return redirect('/platform')
+    token=secrets.token_urlsafe(32)
+    b='<section class="login-card"><div class="brand"><span class="logo">C</span><span>CashPoint Manager<small>إدارة المنصة</small></span></div><h1>دخول مدير المنصة</h1><p>حساب خاص بإدارة المؤسسات والاشتراكات.</p><form method="post" action="/platform/login"><input type="hidden" name="platform_csrf" value="'+token+'">'+field('اسم المستخدم','<input name="username" autocomplete="username" required>')+field('كلمة المرور','<input name="password" type="password" autocomplete="current-password" required>')+button('دخول لوحة الإدارة')+'</form><div class="signup-link"><a href="/login">دخول المؤسسات والعمال</a></div></section>'
+    r=page(None,'دخول مدير المنصة',b); r.set_cookie('cp_platform_login',token,httponly=True,secure=SECURE,samesite='strict',max_age=600,path='/platform'); return r
+
+@app.post('/platform/login')
+async def platform_login_post(req:Request):
+    f=await req.form(); token=req.cookies.get('cp_platform_login','')
+    if not token or not hmac.compare_digest(token,str(f.get('platform_csrf',''))): return redirect('/platform/login')
+    username=str(f.get('username',''))[:100].strip(); password=str(f.get('password',''))[:1024]; key='platform-ip:'+(req.client.host if req.client else 'unknown'); t=int(time.time())
+    with transaction() as c:
+        a=c.execute('SELECT * FROM login_attempts WHERE key=?',(key,)).fetchone()
+        if a and a['until']>t and a['count']>=8: return page(None,'الدخول مؤجل','<section class="login-card">حاول مرة أخرى بعد 15 دقيقة.</section>',status=429)
+        u=c.execute('SELECT * FROM platform_admins WHERE LOWER(username)=LOWER(?) AND active=1',(username,)).fetchone()
+        ok=verify(password,u['password'] if u else '0'*32+'$'+'0'*64)
+        if not u or not ok:
+            count=a['count']+1 if a and a['until']>t else 1; until=a['until'] if a and a['until']>t else t+900
+            c.execute('INSERT INTO login_attempts VALUES(?,?,?) ON CONFLICT(key) DO UPDATE SET count=excluded.count,until=excluded.until',(key,count,until))
+            return page(None,'تعذر الدخول','<section class="login-card"><h2>بيانات الدخول غير صحيحة</h2><a class="secondary" href="/platform/login">حاول مجدداً</a></section>',status=401)
+        c.execute('DELETE FROM login_attempts WHERE key=?',(key,)); c.execute('DELETE FROM platform_sessions WHERE expires<?',(t,))
+        raw=secrets.token_urlsafe(32); c.execute('INSERT INTO platform_sessions VALUES(?,?,?,?)',(hashlib.sha256(raw.encode()).hexdigest(),u['id'],secrets.token_urlsafe(32),t+4*3600))
+    r=redirect('/platform'); r.set_cookie('cp_platform_session',raw,httponly=True,secure=SECURE,samesite='strict',max_age=4*3600,path='/platform'); r.delete_cookie('cp_platform_login',path='/platform'); return r
+
+@app.post('/platform/logout')
+async def platform_logout(req:Request):
+    u=platform_current(req)
+    if u:
+        try: checked(u,await req.form())
+        except ValueError: return platform_error(u,'طلب غير صالح.',403)
+        with transaction() as c: c.execute('DELETE FROM platform_sessions WHERE token=?',(u['token'],))
+    r=redirect('/platform/login'); r.delete_cookie('cp_platform_session',path='/platform'); return r
+
+@app.get('/platform')
+def platform_dashboard(req:Request):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    q=str(req.query_params.get('q',''))[:100].strip(); state_filter=req.query_params.get('state','')
+    with connect() as c:
+        orgs=c.execute("SELECT o.*, (SELECT name FROM users WHERE org_id=o.id AND role='owner' LIMIT 1) AS owner_name, (SELECT username FROM users WHERE org_id=o.id AND role='owner' LIMIT 1) AS owner_login, (SELECT COUNT(*) FROM users WHERE org_id=o.id AND role='worker') AS workers FROM organizations o ORDER BY o.id DESC").fetchall()
+        counts={k:0 for k in STATUS_LABELS}
+        for org in orgs: counts[effective_status(org)]+=1
+        metrics=[('إجمالي المؤسسات',len(orgs),'wallet'),('الاشتراكات النشطة',counts['active'],'cash'),('في انتظار التفعيل',counts['pending'],'deposit'),('الاشتراكات المنتهية',counts['expired'],'deposit'),('المؤسسات الموقوفة',counts['suspended'],'deposit')]
+        b='<div class="metrics platform-metrics">'+''.join(f'<div class="metric {cls}"><span>{label}</span><strong>{n}</strong></div>' for label,n,cls in metrics)+'</div>'
+        rows=[]
+        for org in orgs:
+            state=effective_status(org)
+            if q and q.lower() not in ' '.join(str(org[k] or '') for k in ('name','code','owner_name','owner_login')).lower(): continue
+            if state_filter and state_filter!=state: continue
+            rows.append([enc(org['name']),enc(org['code']),enc(org['owner_name'] or '—'),org['workers'],status_badge(org),enc(org['subscription_until'] or '—'),f'<a class="secondary" href="/platform/org/{org["id"]}">إدارة الاشتراك</a>'])
+        filters='<form class="platform-filter" action="/platform" method="get">'+field('البحث',f'<input name="q" value="{enc(q)}" placeholder="اسم المؤسسة أو رمزها">')+field('الحالة',filter_select('state',list(STATUS_LABELS.items()),state_filter))+button('بحث')+'</form>'
+        b+=card('المؤسسات',filters+table(['المؤسسة','الرمز','المسؤول','العمال','الحالة','صالحة حتى UTC','الإجراء'],rows),'لا تعرض هذه اللوحة أرصدة المؤسسات أو معاملاتها أو ودائع زبائنها.')
+    return page(u,'إدارة الاشتراكات',b,req.query_params.get('msg',''))
+
+def subscription_table(rows):
+    return table(['التاريخ UTC','المؤسسة','الإجراء','الحالة السابقة','الصلاحية الجديدة','المبلغ المسجل MRU','مرجع الدفع','السبب','المدير'],[[enc(r['created']),enc(r['org_name']),('تفعيل / تجديد' if r['action']=='activate' else 'إيقاف'),STATUS_LABELS.get(r['old_status'],'—'),enc(r['new_until'] or '—'),money(r['amount']),enc(r['payment_reference'] or '—'),enc(r['reason']),enc(r['admin_name'])] for r in rows])
+
+def subscription_rows(c,org_id=None):
+    sql='SELECT h.*,o.name org_name,a.name admin_name FROM subscription_history h JOIN organizations o ON o.id=h.org_id JOIN platform_admins a ON a.id=h.admin_id'
+    args=()
+    if org_id is not None: sql+=' WHERE h.org_id=?'; args=(org_id,)
+    return c.execute(sql+' ORDER BY h.id DESC LIMIT 500',args).fetchall()
+
+@app.get('/platform/history')
+def platform_history(req:Request):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    with connect() as c:
+        rows=subscription_rows(c)
+        b=card('سجل التفعيل والإيقاف',subscription_table(rows),'آخر 500 إجراء. مبالغ الاشتراك مسجلة يدوياً وليست تحصيلات مؤكدة من بوابة دفع.')
+    return page(u,'سجل الاشتراكات',b)
+
+@app.get('/platform/org/{org_id}')
+def platform_org(req:Request,org_id:int):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    with connect() as c:
+        o=c.execute('SELECT * FROM organizations WHERE id=?',(org_id,)).fetchone()
+        if not o: return platform_error(u,'المؤسسة غير موجودة.',404)
+        info=table(['البيان','القيمة'],[['الرمز',enc(o['code'])],['الحالة',status_badge(o)],['الاشتراك صالح حتى',enc(o['subscription_until'] or 'غير محدد')],['تاريخ التسجيل',enc(o['created'])],['سبب الإيقاف',enc(o['suspension_reason'] or '—')]])
+        b=card(enc(o['name']),info)
+        end=(dt.datetime.now(dt.timezone.utc).date()+dt.timedelta(days=30)).isoformat()
+        if o['subscription_until'] and o['subscription_until']>=today(): end=max(end,o['subscription_until'])
+        activation='<input type="hidden" name="action" value="activate">'+field('الاشتراك صالح حتى (شامل اليوم المحدد)',f'<input type="date" name="until" min="{today()}" value="{enc(end)}" required>')+field('المبلغ المقبوض MRU (اختياري)','<input type="number" name="amount" min="0" step="0.01" value="0">')+field('مرجع الدفع (اختياري)',input_('payment_reference','رقم التحويل أو الوصل',required=False))+field('السبب أو ملاحظة الاشتراك',input_('reason','دفع اشتراك / فترة تجريبية'))
+        stop='<input type="hidden" name="action" value="suspend">'+field('سبب الإيقاف',input_('reason','عدم دفع الاشتراك مثلاً'))
+        b+='<div class="two">'+card('تفعيل أو تجديد',form(u,f'/platform/org/{org_id}',activation,'تفعيل الاشتراك'),'يُفتح الحساب لمسؤول المؤسسة وجميع عمالها النشطين. يتوقف الدخول تلقائياً بعد تاريخ الانتهاء.')+card('إيقاف المؤسسة',form(u,f'/platform/org/{org_id}',stop,'إيقاف المؤسسة'),'يُنهى وصول جميع حسابات المؤسسة فوراً دون حذف أي بيانات.')+'</div>'
+        b+=card('سجل هذه المؤسسة',subscription_table(subscription_rows(c,org_id)))
+    return page(u,'إدارة اشتراك المؤسسة',b)
+
+@app.post('/platform/org/{org_id}')
+async def platform_org_post(req:Request,org_id:int):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    f=await req.form()
+    try:
+        checked(u,f); action=val(f,'action'); reason=val(f,'reason',250); request_id=val(f,'request_id',100)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{20,100}',request_id): raise ValueError('معرف الطلب غير صالح.')
+        if action not in ('activate','suspend'): raise ValueError('إجراء غير صالح.')
+        with transaction() as c:
+            platform_authorized(c,u)
+            o=c.execute('SELECT * FROM organizations WHERE id=?',(org_id,)).fetchone()
+            if not o: raise ValueError('المؤسسة غير موجودة.')
+            prior=c.execute('SELECT org_id,admin_id FROM subscription_history WHERE request_id=?',(request_id,)).fetchone()
+            if prior:
+                if prior['org_id']!=org_id or prior['admin_id']!=u['id']: raise ValueError('طلب غير صالح.')
+                return redirect(f'/platform/org/{org_id}')
+            old_status=effective_status(o)
+            if action=='activate':
+                until=dt.date.fromisoformat(val(f,'until',10)).isoformat()
+                if until<today(): raise ValueError('تاريخ الصلاحية لا يمكن أن يكون في الماضي.')
+                amount=cents(f.get('amount') or '0',True); payment_ref=val(f,'payment_reference',120,False)
+                c.execute("UPDATE organizations SET status='active',subscription_until=?,suspension_reason='' WHERE id=?",(until,org_id))
+            else:
+                until=o['subscription_until']; amount=0; payment_ref=''
+                c.execute("UPDATE organizations SET status='suspended',suspension_reason=? WHERE id=?",(reason,org_id))
+            # Revoke all tenant sessions for this org. A renewal also requires fresh login.
+            c.execute('DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id=?)',(org_id,))
+            c.execute('INSERT INTO subscription_history(org_id,admin_id,action,old_status,old_until,new_until,amount,payment_reference,reason,created,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)',(org_id,u['id'],action,old_status,o['subscription_until'],until,amount,payment_ref,reason,now(),request_id))
+        return redirect(f'/platform/org/{org_id}')
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return platform_error(u,str(e) if isinstance(e,ValueError) else 'تعذر تحديث الاشتراك.')
+
+@app.get('/platform/account')
+def platform_account(req:Request):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    b=card('حساب مدير المنصة',table(['البيان','القيمة'],[['الاسم',enc(u['name'])],['المستخدم',enc(u['username'])]]))+card('تغيير كلمة المرور',form(u,'/platform/account',field('كلمة المرور الحالية',input_('current_password',type_='password'))+field('كلمة المرور الجديدة (12 حرفاً على الأقل)',input_('password',type_='password'))+field('تأكيد كلمة المرور',input_('confirm',type_='password')),'حفظ وتسجيل الخروج'))
+    return page(u,'حسابي',b)
+
+@app.post('/platform/account')
+async def platform_account_post(req:Request):
+    u=platform_current(req)
+    if not u: return redirect('/platform/login')
+    f=await req.form()
+    try:
+        checked(u,f); pw=val(f,'password',256)
+        if len(pw)<12 or pw!=str(f.get('confirm','')): raise ValueError('كلمتا المرور غير متطابقتين أو أقل من 12 حرفاً.')
+        if not verify(str(f.get('current_password',''))[:1024],u['password']): raise ValueError('كلمة المرور الحالية غير صحيحة.')
+        with transaction() as c:
+            platform_authorized(c,u)
+            c.execute('UPDATE platform_admins SET password=? WHERE id=?',(password_hash(pw),u['id'])); c.execute('DELETE FROM platform_sessions WHERE admin_id=?',(u['id'],))
+        r=redirect('/platform/login'); r.delete_cookie('cp_platform_session',path='/platform'); return r
+    except ValueError as e: return platform_error(u,str(e))
+
+
+initdb()
+
+if __name__=='__main__':
+    import argparse, getpass, uvicorn
+    ap=argparse.ArgumentParser(); ap.add_argument('command',choices=['serve','backup','platform-admin','platform-reset']); ap.add_argument('--host',default='127.0.0.1'); ap.add_argument('--port',default=8000,type=int); ap.add_argument('--output',default=''); args=ap.parse_args()
+    if args.command in ('platform-admin','platform-reset'):
+        username=input('Platform administrator username: ').strip()
+        if not re.fullmatch(r'[A-Za-z0-9_.-]{3,60}',username): sys.exit('Invalid username.')
+        name=input('Platform administrator display name: ').strip() or 'مدير المنصة' if args.command=='platform-admin' else ''
+        p=getpass.getpass('Password (minimum 12 characters): '); p2=getpass.getpass('Confirm password: ')
+        if not 12<=len(p)<=256 or p!=p2: sys.exit('Passwords do not match or invalid length.')
+        with transaction() as c:
+            if args.command=='platform-admin':
+                if c.execute('SELECT 1 FROM platform_admins').fetchone(): sys.exit('Platform administrator already exists. Use platform-reset to recover it.')
+                c.execute('INSERT INTO platform_admins(username,name,password) VALUES(?,?,?)',(username,name,password_hash(p)))
+            else:
+                r=c.execute('SELECT id FROM platform_admins WHERE LOWER(username)=LOWER(?)',(username,)).fetchone()
+                if not r: sys.exit('Platform administrator not found.')
+                c.execute('UPDATE platform_admins SET password=? WHERE id=?',(password_hash(p),r['id'])); c.execute('DELETE FROM platform_sessions WHERE admin_id=?',(r['id'],))
+        print('Platform administrator saved successfully.')
+    elif args.command=='backup':
+        if DATABASE_URL: sys.exit('For PostgreSQL use a secured pg_dump backup; SQLite backup is not available.')
+        if not args.output: sys.exit('Specify --output backup.sqlite3')
+        target=Path(args.output).resolve()
+        if target.exists(): sys.exit('Output already exists; choose a new path.')
+        target.parent.mkdir(parents=True,exist_ok=True)
+        with connect() as source, sqlite3.connect(target) as dest: source.backup(dest)
+        print('Backup saved:',target)
+    else: uvicorn.run(app,host=args.host,port=args.port)
