@@ -66,7 +66,18 @@ class IntegrationTests(unittest.TestCase):
             orgs={r['code']:r['id'] for r in c.execute('SELECT * FROM organizations')}
             self.assertEqual(c.execute('SELECT status FROM organizations WHERE id=?',(orgs['alpha'],)).fetchone()[0],'pending')
             self.assertEqual(c.execute('SELECT COUNT(*) FROM points WHERE org_id=?',(orgs['alpha'],)).fetchone()[0],1)
+            for oid in orgs.values():
+                self.assertEqual({r[0] for r in c.execute('SELECT name FROM wallets WHERE org_id=?',(oid,))},set(app.DEFAULT_WALLETS))
+            # Simulate an existing tenant with a custom spelling and a missing wallet.
+            c.execute("UPDATE wallets SET name='click' WHERE org_id=? AND name='Click'",(orgs['alpha'],))
+            c.execute("DELETE FROM wallets WHERE org_id=? AND name='BIM'",(orgs['alpha'],))
+            click_id=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='click'",(orgs['alpha'],)).fetchone()[0]
             c.execute('INSERT INTO platform_admins(username,name,password) VALUES(?,?,?)',('superadmin','Platform Admin',app.password_hash(PW)))
+        app.initdb(); app.initdb()
+        with app.connect() as c:
+            names={r[0] for r in c.execute('SELECT name FROM wallets WHERE org_id=?',(orgs['alpha'],))}
+            self.assertEqual(names,(set(app.DEFAULT_WALLETS)-{'Click'})|{'click'})
+            self.assertEqual(c.execute("SELECT id FROM wallets WHERE org_id=? AND name='click'",(orgs['alpha'],)).fetchone()[0],click_id)
         admin=TestClient(app.app,follow_redirects=False)
         token=hidden(admin.get('/platform/login'),'platform_csrf')
         self.assertEqual(admin.post('/platform/login',data={'platform_csrf':token,'username':'admin','password':PW}).status_code,401)
@@ -137,6 +148,34 @@ class IntegrationTests(unittest.TestCase):
         with app.connect() as c:
             bal=c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(orgs['alpha'],)).fetchone()
             self.assertEqual(tuple(bal),(139600,71000,30000,600))
+            total,points,wallets,details=app.financial_report(c,orgs['alpha'],app.today())
+            self.assertEqual(total['float']+total['liability'],101000)
+            self.assertEqual([total[k] for k in ('day_in','day_out','day_rev','day_deposit','day_refund')],[10000,1000,600,30000,0])
+            self.assertEqual([wallets[aw][k] for k in ('float','day_in','day_out','day_rev')],[71000,10000,1000,600])
+            self.assertEqual(details[ap,aw]['day_rev'],600)
+            self.assertEqual(points[ap]['liability'],30000)
+            self.assertEqual(len(wallets),6)
+            self.assertTrue(all(r['float']==0 and r['day_rev']==0 for wid,r in wallets.items() if wid!=aw))
+            bt,_,bw_report,_=app.financial_report(c,orgs['beta'],app.today())
+            self.assertEqual((bt['day_deposit'],bw_report[bw]['day_out'],bw_report[bw]['day_rev']),(10000,5000,200))
+        self.assertIn('رأس المال',a.get('/').text)
+        self.assertIn('1,010.00',a.get('/').text)
+        self.assertIn('الحركة اليومية للمحافظ',a.get('/').text)
+        self.assertIn('Gaza pay',a.get('/').text)
+        self.assertIn('حساب الودائع النقدية',a.get('/deposits').text)
+        self.assertNotIn('حساب الودائع النقدية',w1.get('/deposits').text)
+        self.assertNotIn('صرف وديعة نقدية لصاحبها',w1.get('/deposits').text)
+        self.assertEqual(send(a,'/management',{'action':'wallet','name':'CLICK'}).status_code,400)
+        with app.connect() as c:
+            click=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='Click'",(orgs['beta'],)).fetchone()[0]
+        rid(send(b,'/funding',{'point_id':bp,'kind':'wallet_add','wallet_id':click,'amount':'250','note':'Click opening'}))
+        rid(send(wb,'/entry',{'wallet_id':click,'kind':'cashout','amount':'20','fee':'1'}))
+        rid(send(wb,'/entry',{'wallet_id':click,'kind':'cashin','amount':'30','fee':'2'}))
+        with app.connect() as c:
+            bt,_,w_report,_=app.financial_report(c,orgs['beta'],app.today())
+            self.assertEqual([w_report[click][k] for k in ('float','day_out','day_in','day_rev')],[24000,2000,3000,300])
+            self.assertEqual([w_report[bw][k] for k in ('float','day_out','day_in','day_rev')],[85000,5000,0,200])
+            self.assertEqual([bt[k] for k in ('float','day_out','day_in','day_rev')],[109000,7000,3000,500])
         # Earmarked cash cannot be removed even if total cash is sufficient.
         self.assertEqual(send(a,'/funding',{'point_id':ap,'kind':'cash_remove','amount':'1200','note':'reserved'}).status_code,400)
         self.assertEqual(send(a,'/refund',{'person_id':aperson,'amount':'301','note':'excess'},'/deposits').status_code,400)
@@ -146,6 +185,23 @@ class IntegrationTests(unittest.TestCase):
         with app.connect() as c:
             bal=c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(orgs['alpha'],)).fetchone()
             self.assertEqual(tuple(bal),(130500,70000,20000,500))
+            total,_,wallets,_=app.financial_report(c,orgs['alpha'],app.today())
+            self.assertEqual(total['float']+total['liability'],90000)
+            self.assertEqual([total[k] for k in ('day_deposit','day_refund','deposited','refunded','liability')],[30000,10000,30000,10000,20000])
+            self.assertEqual([wallets[aw][k] for k in ('float','day_in','day_out','day_rev')],[70000,10000,0,500])
+        # A correction of a previous day's transaction is signed today, not
+        # silently removed from the old day's report (current balance unchanged).
+        previous=(dt.date.fromisoformat(app.today())-dt.timedelta(days=1)).isoformat()
+        with app.transaction() as c:
+            old_created=c.execute('SELECT created FROM ledger WHERE id=?',(ar2,)).fetchone()[0]
+            c.execute('UPDATE ledger SET created=? WHERE id=?',(previous+' 12:00:00',ar2))
+        with app.connect() as c:
+            _,_,today_wallets,_=app.financial_report(c,orgs['alpha'],app.today())
+            _,_,previous_wallets,_=app.financial_report(c,orgs['alpha'],previous)
+            self.assertEqual([today_wallets[aw][k] for k in ('float','day_out','day_rev')],[70000,-1000,400])
+            self.assertEqual([previous_wallets[aw][k] for k in ('day_in','day_out','day_rev')],[0,1000,100])
+        with app.transaction() as c:
+            c.execute('UPDATE ledger SET created=? WHERE id=?',(old_created,ar2))
         self.assertIn('ALPHA-PRIVATE-REF',a.get('/export').text)
         self.assertNotIn('BETA-PRIVATE-REF',a.get('/export').text)
         self.assertEqual(w1.post('/entry',data={'wallet_id':aw,'amount':'10','kind':'cashin','fee':'0'}).status_code,400)
@@ -217,6 +273,7 @@ class IntegrationTests(unittest.TestCase):
                 with app.connect() as c:
                     o=c.execute("SELECT * FROM organizations WHERE code='old'").fetchone()
                     self.assertEqual(o['status'],'active'); self.assertIsNone(o['subscription_until'])
+                    self.assertEqual({r[0] for r in c.execute('SELECT name FROM wallets WHERE org_id=?',(o['id'],))},set(app.DEFAULT_WALLETS))
             finally: app.DB=old; app.DATABASE_URL=old_url
 
 if __name__=='__main__': unittest.main()
