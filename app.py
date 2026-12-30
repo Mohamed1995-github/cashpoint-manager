@@ -35,6 +35,10 @@ CREATE INDEX IF NOT EXISTS ledger_point ON ledger(org_id,point_id,created);
 CREATE INDEX IF NOT EXISTS ledger_wallet ON ledger(org_id,point_id,wallet_id);
 CREATE INDEX IF NOT EXISTS ledger_person ON ledger(org_id,person_id);
 CREATE INDEX IF NOT EXISTS ledger_worker ON ledger(org_id,user_id,id);
+CREATE TABLE IF NOT EXISTS daily_batches(id INTEGER PRIMARY KEY,org_id INTEGER NOT NULL REFERENCES organizations(id),point_id INTEGER NOT NULL,user_id INTEGER NOT NULL,day TEXT NOT NULL,created TEXT NOT NULL,request_id TEXT NOT NULL,UNIQUE(org_id,id),UNIQUE(org_id,request_id),FOREIGN KEY(org_id,point_id) REFERENCES points(org_id,id),FOREIGN KEY(org_id,user_id) REFERENCES users(org_id,id));
+CREATE TABLE IF NOT EXISTS daily_batch_items(ledger_id INTEGER NOT NULL,org_id INTEGER NOT NULL,batch_id INTEGER NOT NULL,deposit_total INTEGER NOT NULL DEFAULT 0 CHECK(deposit_total>=0),withdrawal_total INTEGER NOT NULL DEFAULT 0 CHECK(withdrawal_total>=0),PRIMARY KEY(ledger_id),FOREIGN KEY(org_id,ledger_id) REFERENCES ledger(org_id,id),FOREIGN KEY(org_id,batch_id) REFERENCES daily_batches(org_id,id));
+CREATE INDEX IF NOT EXISTS daily_batch_user ON daily_batches(org_id,user_id,day);
+CREATE INDEX IF NOT EXISTS daily_batch_entries ON daily_batch_items(org_id,batch_id);
 """
 
 def connect():
@@ -144,12 +148,12 @@ def table(headers,rows):
     if not rows: return '<div class="empty">لا توجد بيانات مسجلة بعد.</div>'
     return '<div class="table-wrap"><table><thead><tr>'+''.join(f'<th>{x}</th>' for x in headers)+'</tr></thead><tbody>'+''.join('<tr>'+''.join(f'<td>{x}</td>' for x in r)+'</tr>' for r in rows)+'</tbody></table></div>'
 
-NAV=[('/','الرئيسية','◫'),('/entry','تسجيل معاملة','↔'),('/deposits','الودائع النقدية','▣'),('/ledger','سجل العمليات','≡'),('/management','إدارة النقاط والعمال','⚙'),('/funding','تمويل الصناديق','＋')]
+NAV=[('/','الرئيسية','◫'),('/entry','تسجيل معاملة','↔'),('/daily','الإدخال اليومي المجمع','▤'),('/deposits','الودائع النقدية','▣'),('/ledger','سجل العمليات','≡'),('/management','إدارة النقاط والعمال','⚙'),('/funding','تمويل الصناديق','＋')]
 def page(u,title,body,msg='',status=200):
     msg_html=f'<div class="notice">{enc(msg)}</div>' if msg else ''
     if u:
         platform=u['role']=='platform'
-        nav=[('/platform','إدارة المؤسسات','◫'),('/platform/history','سجل الاشتراكات','≡'),('/platform/account','حسابي','◎')] if platform else (NAV if owner(u) else NAV[1:3]+[('/my-work','عملياتي الخاصة','≡')])+[('/account','حسابي','◎')]
+        nav=[('/platform','إدارة المؤسسات','◫'),('/platform/history','سجل الاشتراكات','≡'),('/platform/account','حسابي','◎')] if platform else (NAV if owner(u) else NAV[1:4]+[('/my-work','عملياتي الخاصة','≡')])+[('/account','حسابي','◎')]
         home_url='/platform' if platform else '/'; logout_url='/platform/logout' if platform else '/logout'
         role_label='مدير المنصة' if platform else ('مسؤول المؤسسة' if owner(u) else 'عامل')
         sidebar='<aside><a class="brand" href="'+home_url+'"><span class="logo">C</span><span>CashPoint<small>إدارة نقاط الخدمات المالية</small></span></a><nav>'+''.join(f'<a href="{p}"><span>{ico}</span>{n}</a>' for p,n,ico in nav)+'</nav><div class="profile"><div class="avatar">'+enc(u['name'][:1])+'</div><div><b>'+enc(u['name'])+'</b><small>'+role_label+'</small></div></div><form method="post" action="'+logout_url+'">'+csrf(u)+'<button class="logout">تسجيل الخروج</button></form></aside>'
@@ -179,7 +183,19 @@ def point_field(c,u):
     r=c.execute('SELECT name FROM points WHERE id=? AND org_id=?',(u['point_id'],u['org_id'])).fetchone()
     return field('نقطة الخدمة',f'<div class="fixed">{enc(r[0] if r else "غير محددة")}</div>')
 
-KINDS={'cashin':'إيداع في محفظة','cashout':'سحب من محفظة','deposit':'وديعة نقدية باسم شخص','refund':'رد وديعة','cash_add':'تمويل نقدي','cash_remove':'سحب تمويل نقدي','wallet_add':'تمويل المحفظة','wallet_remove':'سحب تمويل المحفظة','cash_to_wallet':'تمويل المحفظة من الصندوق','wallet_to_cash':'استرجاع المحفظة إلى الصندوق','reverse':'عكس عملية'}
+KINDS={'cashin':'إيداع في محفظة','cashout':'سحب من محفظة','daily_total':'إجمالي معاملات يومية','deposit':'وديعة نقدية باسم شخص','refund':'رد وديعة','cash_add':'تمويل نقدي','cash_remove':'سحب تمويل نقدي','wallet_add':'تمويل المحفظة','wallet_remove':'سحب تمويل المحفظة','cash_to_wallet':'تمويل المحفظة من الصندوق','wallet_to_cash':'استرجاع المحفظة إلى الصندوق','reverse':'عكس عملية'}
+
+def today_modes(c,org,user,p,day):
+    """Unreversed customer transactions for this user's point and UTC day."""
+    last=(dt.date.fromisoformat(day)+dt.timedelta(days=1)).isoformat()
+    rows=c.execute("""SELECT DISTINCT l.wallet_id,l.kind FROM ledger l
+        WHERE l.org_id=? AND l.user_id=? AND l.point_id=? AND l.created>=? AND l.created<?
+        AND l.kind IN ('cashin','cashout','daily_total')
+        AND NOT EXISTS (SELECT 1 FROM ledger rev WHERE rev.org_id=l.org_id AND rev.reversal_of=l.id)
+    """,(org,user,p,day,last))
+    modes={}
+    for r in rows: modes.setdefault(r['wallet_id'],set()).add(r['kind'])
+    return modes
 
 def balances(c,org,p,w=None,person=None):
     cash=c.execute('SELECT COALESCE(SUM(cash),0) FROM ledger WHERE org_id=? AND point_id=?',(org,p)).fetchone()[0]
@@ -199,6 +215,9 @@ def post(c,u,p,kind,amount,fee=0,w=None,person=None,reference='',note='',request
         return old['id']
     if kind in ('cashin','cashout','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash'):
         if not w or not c.execute('SELECT 1 FROM wallets WHERE id=? AND org_id=? AND active=1',(w,org)).fetchone(): raise ValueError('اختر محفظة نشطة.')
+    created=now()
+    if kind in ('cashin','cashout') and 'daily_total' in today_modes(c,org,u['id'],p,created[:10]).get(w,set()):
+        raise ValueError('سجلت إجمالي اليوم لهذه المحفظة بالفعل؛ اطلب من المسؤول تصحيحه قبل تسجيل معاملات فردية.')
     if kind in ('deposit','refund'):
         if not person or not c.execute('SELECT 1 FROM people WHERE id=? AND point_id=? AND org_id=?',(person,p,org)).fetchone(): raise ValueError('صاحب الوديعة غير صالح لهذه النقطة.')
     if kind=='cashin': delta=(amount+fee,-amount,0,fee)
@@ -221,7 +240,7 @@ def post(c,u,p,kind,amount,fee=0,w=None,person=None,reference='',note='',request
     # Deposited cash is earmarked: reserve total outstanding customer liabilities.
     owed=c.execute('SELECT COALESCE(SUM(liability),0) FROM ledger WHERE org_id=? AND point_id=?',(org,p)).fetchone()[0]
     if cash+delta[0] < owed+delta[2]: raise ValueError('لا يمكن استخدام الأموال المحجوزة لأصحاب الودائع في هذه العملية.')
-    cur=c.execute('INSERT INTO ledger(org_id,point_id,wallet_id,person_id,user_id,kind,amount,fee,cash,float,liability,revenue,reference,note,created,request_id,reversal_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',(org,p,w,person,u['id'],kind,amount,fee,*delta,reference,note,now(),request_id,reversal['id'] if reversal else None))
+    cur=c.execute('INSERT INTO ledger(org_id,point_id,wallet_id,person_id,user_id,kind,amount,fee,cash,float,liability,revenue,reference,note,created,request_id,reversal_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id',(org,p,w,person,u['id'],kind,amount,fee,*delta,reference,note,created,request_id,reversal['id'] if reversal else None))
     return cur.fetchone()[0]
 
 @app.get('/healthz')
@@ -315,16 +334,19 @@ def financial_report(c,org,day):
     rows=c.execute("""
         WITH movements AS (
             SELECT l.*,COALESCE(original.kind,l.kind) AS operation_kind,
+                   COALESCE(item.deposit_total,0) AS aggregate_in,COALESCE(item.withdrawal_total,0) AS aggregate_out,
+                   CASE WHEN l.reversal_of IS NULL THEN 1 ELSE -1 END AS movement_sign,
                    CASE WHEN l.created>=? AND l.created<? THEN 1 ELSE 0 END AS in_day
             FROM ledger l
             LEFT JOIN ledger original ON original.org_id=l.org_id AND original.id=l.reversal_of
+            LEFT JOIN daily_batch_items item ON item.org_id=l.org_id AND item.ledger_id=COALESCE(l.reversal_of,l.id)
             WHERE l.org_id=?
         )
         SELECT point_id,wallet_id,
             SUM(cash) cash,SUM(float) float,SUM(liability) liability,SUM(revenue) revenue,
             SUM(in_day) day_count,
-            SUM(CASE WHEN in_day=1 AND operation_kind='cashin' THEN -float ELSE 0 END) day_in,
-            SUM(CASE WHEN in_day=1 AND operation_kind='cashout' THEN float ELSE 0 END) day_out,
+            SUM(CASE WHEN in_day=1 AND operation_kind='cashin' THEN -float WHEN in_day=1 AND operation_kind='daily_total' THEN aggregate_in*movement_sign ELSE 0 END) day_in,
+            SUM(CASE WHEN in_day=1 AND operation_kind='cashout' THEN float WHEN in_day=1 AND operation_kind='daily_total' THEN aggregate_out*movement_sign ELSE 0 END) day_out,
             SUM(CASE WHEN in_day=1 THEN revenue ELSE 0 END) day_rev,
             SUM(CASE WHEN in_day=1 AND operation_kind='deposit' THEN liability ELSE 0 END) day_deposit,
             SUM(CASE WHEN in_day=1 AND operation_kind='refund' THEN -liability ELSE 0 END) day_refund,
@@ -386,7 +408,7 @@ def entry(req:Request):
     if not u: return redirect('/login')
     with connect() as c:
         b=point_field(c,u)+field('نوع المحفظة',select('wallet_id',active_wallets(c,u),'اختر المحفظة'))+field('نوع العملية',select('kind',[('cashin','إيداع في محفظة العميل'),('cashout','سحب من محفظة العميل')]))+field('المبلغ MRU',input_('amount','0.00','number'))+field('العمولة النقدية MRU', '<input type="number" name="fee" value="0" min="0" step="0.01" required>')+field('مرجع العملية / رقم الهاتف',input_('reference','اختياري',required=False))+field('ملاحظة',input_('note','اختياري',required=False))
-        b=card('معاملة محفظة إلكترونية',form(u,'/entry',b,'حفظ المعاملة'),'الإيداع: يزيد الصندوق وينقص رصيد المحفظة. السحب: العكس. تسجل العمولة النقدية المقبوضة فقط.')
+        b=card('معاملة محفظة إلكترونية',form(u,'/entry',b,'حفظ المعاملة')+'<div class="actions"><a class="secondary" href="/daily">إدخال إجمالي اليوم بدلاً من المعاملات الفردية</a></div>','الإيداع: يزيد الصندوق وينقص رصيد المحفظة. السحب: العكس. تسجل العمولة النقدية المقبوضة فقط.')
         if not owner(u):
             rows=c.execute('SELECT id,kind,amount,fee,created FROM ledger WHERE org_id=? AND user_id=? AND kind IN (\'cashin\',\'cashout\') ORDER BY id DESC LIMIT 5',(u['org_id'],u['id'])).fetchall()
             b+=card('آخر معاملاتك',table(['الرقم','النوع','المبلغ','العمولة','التاريخ UTC'],[[r['id'],KINDS[r['kind']],money(r['amount']),money(r['fee']),r['created']] for r in rows]))
@@ -404,6 +426,124 @@ async def entry_post(req:Request):
             p=point_id(c,u,f); n=post(c,u,p,kind,cents(f.get('amount')),cents(f.get('fee'),True),int(f.get('wallet_id',0)),reference=val(f,'reference',120,False),note=val(f,'note',250,False),request_id=val(f,'request_id'))
         return redirect('/receipt/'+str(n))
     except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر تسجيل العملية.')
+
+def wallet_state(c,org,p):
+    """A single consistent balance read for the selected point."""
+    rows=c.execute('SELECT wallet_id,COALESCE(SUM(float),0) float,COALESCE(SUM(cash),0) cash,COALESCE(SUM(liability),0) liability FROM ledger WHERE org_id=? AND point_id=? GROUP BY wallet_id',(org,p)).fetchall()
+    return ({r['wallet_id']:int(r['float']) for r in rows if r['wallet_id'] is not None},sum(int(r['cash']) for r in rows),sum(int(r['liability']) for r in rows))
+
+def amount_input(name):
+    return f'<input type="number" name="{name}" min="0" step="0.01" max="100000000000" placeholder="0.00" aria-label="{name}">'
+
+@app.get('/daily')
+def daily(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    with connect() as c:
+        day=today()
+        points=active_points(c,u) if owner(u) else []
+        if owner(u) and not points: return page(u,'الإدخال اليومي المجمع',card('نقطة الخدمة','أضف نقطة خدمة من صفحة الإدارة أولاً.'))
+        try:
+            p=point_id(c,u,{'point_id':req.query_params.get('point_id') or (points[0][0] if points else '')})
+        except (ValueError,TypeError): return failure(u,'اختر نقطة خدمة صالحة.')
+        pn=c.execute('SELECT name FROM points WHERE org_id=? AND id=?',(u['org_id'],p)).fetchone()[0]
+        opts=active_wallets(c,u)
+        modes=today_modes(c,u['org_id'],u['id'],p,day)
+        state,cash,owed=wallet_state(c,u['org_id'],p) if owner(u) else ({},0,0)
+        b=''
+        if owner(u):
+            selector='<select name="point_id">'+''.join(f'<option value="{i}"'+(' selected' if i==p else '')+f'>{enc(n)}</option>' for i,n in points)+'</select>'
+            b+=card('نقطة الخدمة','<form method="get" action="/daily" class="actions">'+field('اختر النقطة',selector)+button('عرض')+'</form><p class="muted">النقد المتاح لهذه النقطة: '+money(cash-owed)+' MRU · <a href="/funding">تمويل النقد والمحافظ</a></p>')
+        headers=['المحفظة']
+        if owner(u): headers+=['الرصيد الحالي','الرصيد الافتتاحي لأول مرة']
+        headers+=['إجمالي السحب (+)','إجمالي الإيداع (−)','العمولات النقدية','حالة التسجيل']
+        rows=[]
+        for wid,name in opts:
+            used=modes.get(wid,set())
+            row=[enc(name)]
+            if owner(u):
+                row+=[money(state.get(wid,0)),amount_input('opening_'+str(wid)) if wid not in state else 'مسجل سابقاً']
+            row+=([amount_input(prefix+'_'+str(wid)) for prefix in ('out','in','fee')]+['متاح'] if not used else ['—','—','—','<span class="muted">'+('إجمالي مسجل' if 'daily_total' in used else 'معاملات فردية مسجلة')+'</span>'])
+            rows.append(row)
+        content=f'<form method="post" action="/daily">{csrf(u)}<input type="hidden" name="point_id" value="{p}"><input type="hidden" name="day" value="{day}"><div class="daily-grid">'+table(headers,rows)+'</div>'+field('مرجع الدفعة / ملاحظة',input_('note','اختياري',required=False))+'<div class="submit">'+button('حفظ الدفعة اليومية')+'</div></form>'
+        b+=card('إجمالي اليوم · '+enc(pn),content,'سجل مجموع عملياتك غير المسجلة فقط. لكل مستخدم ومحفظة ونقطة في اليوم الواحد: إما معاملات فردية أو إجمالي واحد. اترك غير المستخدمة فارغة. الأرصدة الافتتاحية للمحافظ الجديدة لمسؤول المؤسسة فقط.')
+        # Each employee sees only their own batches; the owner can see all at the selected point.
+        q='SELECT b.*,u.name worker FROM daily_batches b JOIN users u ON u.org_id=b.org_id AND u.id=b.user_id WHERE b.org_id=? AND b.point_id=?'
+        args=[u['org_id'],p]
+        if not owner(u): q+=' AND b.user_id=?'; args.append(u['id'])
+        recent=c.execute(q+' ORDER BY b.id DESC LIMIT 15',args).fetchall()
+        b+=card('الدفعات السابقة',table(['الرقم','اليوم','المستخدم','الإيصال'],[[r['id'],enc(r['day']),enc(r['worker']),f'<a href="/daily/receipt/{r["id"]}">عرض الدفعة</a>'] for r in recent]))
+    return page(u,'الإدخال اليومي المجمع',b)
+
+@app.post('/daily')
+async def daily_post(req:Request):
+    u=current(req)
+    if not u: return redirect('/login')
+    f=await req.form()
+    try:
+        checked(u,f); request_id=val(f,'request_id',100)
+        if not re.fullmatch(r'[A-Za-z0-9_-]{20,100}',request_id): raise ValueError('معرف الطلب غير صالح.')
+        with transaction() as c:
+            tenant_authorized(c,u)
+            org=u['org_id']; p=point_id(c,u,f)
+            if not owner(u) and str(f.get('point_id',''))!=str(p): raise ValueError('النقطة غير مصرح بها.')
+            prior=c.execute('SELECT id,user_id,point_id FROM daily_batches WHERE org_id=? AND request_id=?',(org,request_id)).fetchone()
+            if prior:
+                if prior['user_id']!=u['id'] or prior['point_id']!=p: raise ValueError('طلب غير صالح.')
+                return redirect('/daily/receipt/'+str(prior['id']))
+            created=now(); day=created[:10]
+            if val(f,'day',10)!=day: raise ValueError('انتهى يوم العمل. أعد فتح صفحة الإدخال لليوم الجديد.')
+            note=val(f,'note',250,False)
+            opts=dict(active_wallets(c,u))
+            for key in f.keys():
+                if key.startswith(('opening_','out_','in_','fee_')):
+                    if not re.fullmatch(r'(opening|out|in|fee)_[0-9]+',key) or int(key.split('_')[1]) not in opts or len(f.getlist(key))!=1:
+                        raise ValueError('المحفظة غير صالحة أو مكررة.')
+            modes=today_modes(c,org,u['id'],p,day)
+            state,cash,owed=wallet_state(c,org,p)
+            entries=[]; cash_delta=0
+            for wid in opts:
+                opening,out,dep,fee=(cents(f.get(f'{prefix}_{wid}') or '0',True) for prefix in ('opening','out','in','fee'))
+                if not any((opening,out,dep,fee)): continue
+                if opening and (not owner(u) or wid in state): raise ValueError('لا يمكن تكرار الرصيد الافتتاحي أو تعديله من حساب العامل.')
+                if (out or dep or fee) and wid in modes: raise ValueError('توجد معاملات فردية أو إجمالي مسجل اليوم لإحدى المحافظ. صحح القيد أولاً لتجنب التكرار.')
+                if state.get(wid,0)+opening+out-dep<0: raise ValueError('الرصيد النهائي لإحدى المحافظ غير كافٍ. راجع المسؤول أو قم بالتمويل.')
+                cash_delta+=dep-out+fee
+                entries.append((wid,opening,out,dep,fee))
+            if not entries: raise ValueError('أدخل مبلغاً واحداً على الأقل.')
+            if cash+cash_delta<owed: raise ValueError('النقد المتاح لا يكفي لهذه الدفعة بعد حجز الودائع. راجع التمويل.')
+            batch=c.execute('INSERT INTO daily_batches(org_id,point_id,user_id,day,created,request_id) VALUES(?,?,?,?,?,?) RETURNING id',(org,p,u['id'],day,created,request_id)).fetchone()[0]
+            # The full batch is validated and committed atomically. Daily totals
+            # represent a net settlement, not the order of individual transfers.
+            for wid,opening,out,dep,fee in entries:
+                if opening:
+                    req_hash=hashlib.sha256(f'daily:{request_id}:{wid}:opening'.encode()).hexdigest()
+                    lid=c.execute("""INSERT INTO ledger(org_id,point_id,wallet_id,user_id,kind,amount,fee,cash,float,liability,revenue,note,created,request_id)
+                         VALUES(?,?,?,?,'wallet_add',?,0,0,?,0,0,?,?,?) RETURNING id""",(org,p,wid,u['id'],opening,opening,'رصيد افتتاحي لأول مرة',created,req_hash)).fetchone()[0]
+                    c.execute('INSERT INTO daily_batch_items(ledger_id,org_id,batch_id) VALUES(?,?,?)',(lid,org,batch))
+                if out or dep or fee:
+                    req_hash=hashlib.sha256(f'daily:{request_id}:{wid}:total'.encode()).hexdigest()
+                    lid=c.execute("""INSERT INTO ledger(org_id,point_id,wallet_id,user_id,kind,amount,fee,cash,float,liability,revenue,note,created,request_id)
+                         VALUES(?,?,?,?,'daily_total',?,?,?,?,0,?,?,?,?) RETURNING id""",(org,p,wid,u['id'],out+dep or fee,fee,dep-out+fee,out-dep,fee,note,created,req_hash)).fetchone()[0]
+                    c.execute('INSERT INTO daily_batch_items(ledger_id,org_id,batch_id,deposit_total,withdrawal_total) VALUES(?,?,?,?,?)',(lid,org,batch,dep,out))
+        return redirect('/daily/receipt/'+str(batch))
+    except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'تعذر حفظ الدفعة اليومية.')
+
+@app.get('/daily/receipt/{bid}')
+def daily_receipt(req:Request,bid:int):
+    u=current(req)
+    if not u: return redirect('/login')
+    with connect() as c:
+        b=c.execute('SELECT b.*,p.name point,u.name worker FROM daily_batches b JOIN points p ON p.org_id=b.org_id AND p.id=b.point_id JOIN users u ON u.org_id=b.org_id AND u.id=b.user_id WHERE b.id=? AND b.org_id=?',(bid,u['org_id'])).fetchone()
+        if not b or (not owner(u) and b['user_id']!=u['id']): return forbidden(u)
+        items=c.execute("""SELECT l.*,i.deposit_total,i.withdrawal_total,w.name wallet,rev.id reversed_by
+            FROM daily_batch_items i JOIN ledger l ON l.org_id=i.org_id AND l.id=i.ledger_id
+            JOIN wallets w ON w.org_id=l.org_id AND w.id=l.wallet_id
+            LEFT JOIN ledger rev ON rev.org_id=l.org_id AND rev.reversal_of=l.id
+            WHERE i.org_id=? AND i.batch_id=? ORDER BY l.id""",(u['org_id'],bid)).fetchall()
+        rows=[[enc(r['wallet']),KINDS[r['kind']],money(r['amount']) if r['kind']=='wallet_add' else '—',money(r['withdrawal_total']),money(r['deposit_total']),money(r['fee']),f'<a href="/receipt/{r["id"]}">#{r["id"]}</a>','معكوس' if r['reversed_by'] else 'مسجل'] for r in items]
+        body=card('دفعة #'+str(bid),table(['المحفظة','النوع','الافتتاحي','السحب','الإيداع','العمولة','القيد','الحالة'],rows),enc(b['point'])+' · '+enc(b['worker'])+' · '+enc(b['day']))+'<div class="actions"><a class="secondary" href="/daily?point_id='+str(b['point_id'])+'">عودة إلى الإدخال اليومي</a></div>'
+    return page(u,'إيصال الدفعة اليومية',body)
 
 @app.get('/deposits')
 def deposits(req:Request):
@@ -509,6 +649,10 @@ def receipt(req:Request,rid:int):
         r=c.execute('SELECT l.*,p.name point,w.name wallet,a.name person,u.name worker FROM ledger l JOIN points p ON p.id=l.point_id JOIN users u ON u.id=l.user_id LEFT JOIN wallets w ON w.id=l.wallet_id LEFT JOIN people a ON a.id=l.person_id WHERE l.id=? AND l.org_id=?',(rid,u['org_id'])).fetchone()
         if not r or (not owner(u) and r['user_id']!=u['id']): return forbidden(u)
         b='<div class="receipt"><div class="ok">✓</div><h2>تم تسجيل العملية</h2><div class="receipt-number">#'+str(rid)+'</div><div class="balance">'+money(r['amount'])+' MRU</div>'+table(['البيان','القيمة'],[['نوع العملية',KINDS[r['kind']]],['النقطة',enc(r['point'])],['المحفظة',enc(r['wallet'] or '—')],['صاحب الوديعة',enc(r['person'] or '—')],['تغير العمولة',money(r['revenue'])],['التاريخ UTC',enc(r['created'])],['الموظف',enc(r['worker'])],['المرجع',enc(r['reference'])],['الملاحظة',enc(r['note'])]])+'<div class="actions"><a class="secondary" href="/entry">معاملة جديدة</a><a class="secondary" href="/deposits">وديعة جديدة</a></div></div>'
+        item=c.execute('SELECT * FROM daily_batch_items WHERE org_id=? AND ledger_id=?',(u['org_id'],r['reversal_of'] or rid)).fetchone()
+        if item:
+            sign=-1 if r['reversal_of'] else 1
+            b+=card('تفاصيل الدفعة اليومية',table(['السحب MRU','الإيداع MRU','رابط الدفعة'],[[money(sign*item['withdrawal_total']),money(sign*item['deposit_total']),f'<a href="/daily/receipt/{item["batch_id"]}">عرض الدفعة</a>']]))
     return page(u,'إيصال داخلي',card('إيصال تسجيل داخلي',b,'هذا إثبات تسجيل داخل النظام وليس إيصالاً صادراً عن مزود المحفظة.'))
 
 @app.get('/funding')
@@ -582,7 +726,14 @@ async def manage_post(req:Request):
     except (ValueError,TypeError,sqlite3.IntegrityError) as e: return failure(u,str(e) if isinstance(e,ValueError) else 'القيمة موجودة مسبقاً أو غير صالحة.')
 
 def get_ledger(c,u,params,limit=None):
-    sql='SELECT l.*,p.name point,w.name wallet,a.name person,u.name worker,(SELECT id FROM ledger WHERE reversal_of=l.id) reversed_by FROM ledger l JOIN points p ON p.id=l.point_id JOIN users u ON u.id=l.user_id LEFT JOIN wallets w ON w.id=l.wallet_id LEFT JOIN people a ON a.id=l.person_id WHERE l.org_id=?'; args=[u['org_id']]
+    sql='''SELECT l.*,p.name point,w.name wallet,a.name person,u.name worker,
+        (SELECT id FROM ledger WHERE reversal_of=l.id) reversed_by,
+        item.batch_id,
+        CASE WHEN l.reversal_of IS NULL THEN item.deposit_total ELSE -item.deposit_total END aggregate_in,
+        CASE WHEN l.reversal_of IS NULL THEN item.withdrawal_total ELSE -item.withdrawal_total END aggregate_out
+        FROM ledger l JOIN points p ON p.id=l.point_id JOIN users u ON u.id=l.user_id LEFT JOIN wallets w ON w.id=l.wallet_id LEFT JOIN people a ON a.id=l.person_id
+        LEFT JOIN daily_batch_items item ON item.org_id=l.org_id AND item.ledger_id=COALESCE(l.reversal_of,l.id)
+        WHERE l.org_id=?'''; args=[u['org_id']]
     for key,col in [('point','l.point_id'),('wallet','l.wallet_id'),('worker','l.user_id')]:
         if params.get(key): sql+=' AND '+col+'=?'; args.append(int(params[key]))
     for key,op in [('from','>='),('to','<=')]:
@@ -625,9 +776,9 @@ def export(req:Request):
     try:
         with connect() as c: rows=get_ledger(c,u,req.query_params)
     except ValueError: return failure(u,'فلتر غير صالح.')
-    out=io.StringIO(); w=csv.writer(out); w.writerow(['ID','UTC','Point','Worker','Type','Wallet','Person','Amount_MRU','Original_fee_cash_MRU','Cash_delta','Wallet_delta','Liability_delta','Commission_delta','Reference','Note','Reversal_of'])
+    out=io.StringIO(); w=csv.writer(out); w.writerow(['ID','UTC','Point','Worker','Type','Wallet','Person','Amount_MRU','Original_fee_cash_MRU','Cash_delta','Wallet_delta','Liability_delta','Commission_delta','Reference','Note','Reversal_of','Daily_batch_id','Daily_deposit_MRU','Daily_withdrawal_MRU'])
     for r in rows:
-        w.writerow([r['id'],r['created'],csv_safe(r['point']),csv_safe(r['worker']),r['kind'],csv_safe(r['wallet']),csv_safe(r['person']),str(Decimal(r['amount'])/100),str(Decimal(r['fee'])/100),str(Decimal(r['cash'])/100),str(Decimal(r['float'])/100),str(Decimal(r['liability'])/100),str(Decimal(r['revenue'])/100),csv_safe(r['reference']),csv_safe(r['note']),r['reversal_of'] or ''])
+        w.writerow([r['id'],r['created'],csv_safe(r['point']),csv_safe(r['worker']),r['kind'],csv_safe(r['wallet']),csv_safe(r['person']),str(Decimal(r['amount'])/100),str(Decimal(r['fee'])/100),str(Decimal(r['cash'])/100),str(Decimal(r['float'])/100),str(Decimal(r['liability'])/100),str(Decimal(r['revenue'])/100),csv_safe(r['reference']),csv_safe(r['note']),r['reversal_of'] or '',r['batch_id'] or '',str(Decimal(r['aggregate_in'])/100) if r['aggregate_in'] is not None else '',str(Decimal(r['aggregate_out'])/100) if r['aggregate_out'] is not None else ''])
     return StreamingResponse(iter([out.getvalue().encode('utf-8-sig')]),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':'attachment; filename=cashpoint_ledger.csv','Cache-Control':'no-store'})
 
 @app.get('/reverse/{rid}')

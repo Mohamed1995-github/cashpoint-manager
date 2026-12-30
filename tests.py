@@ -260,6 +260,88 @@ class IntegrationTests(unittest.TestCase):
         with app.connect() as c:
             self.assertEqual(tuple(c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(oid,)).fetchone()),(30500,170000,20000,500))
 
+        # Daily batches: a new branch with opening balances and manual totals.
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Daily Branch'}).status_code,303)
+        with app.connect() as c:
+            pp=c.execute("SELECT id FROM points WHERE org_id=? AND name='Daily Branch'",(oid,)).fetchone()[0]
+            ws={r['name']:r['id'] for r in c.execute('SELECT id,name FROM wallets WHERE org_id=?',(oid,))}
+        bim,sed,gaza,click=(ws[k] for k in ('BIM','Sedad','Gaza pay','click'))
+        rid(send(a,'/funding',{'point_id':pp,'kind':'cash_add','amount':'1000','note':'opening cash'}))
+        self.assertEqual(send(a,'/management',{'action':'worker','point_id':pp,'name':'Daily Worker','username':'dailyworker','password':PW}).status_code,303)
+        dw=TestClient(app.app,follow_redirects=False); login(dw,'alpha','dailyworker')
+        self.assertIn('الرصيد الافتتاحي لأول مرة',a.get(f'/daily?point_id={pp}').text)
+        self.assertNotIn('name="opening_',dw.get('/daily').text)
+        self.assertNotIn('النقد المتاح لهذه النقطة',dw.get('/daily').text)
+        self.assertNotIn('Alpha Branch',dw.get('/daily').text)
+        common={'point_id':pp,'day':app.today()}
+        payload={**common,f'opening_{bim}':'500',f'out_{bim}':'100',f'in_{bim}':'40',f'fee_{bim}':'5',
+                 f'opening_{sed}':'300',f'out_{sed}':'20',f'in_{sed}':'80',f'fee_{sed}':'3','note':'Owner daily totals'}
+        nonce3=secrets.token_urlsafe(24)
+        owner_batch=rid(send(a,'/daily',payload,req_id=nonce3))
+        self.assertEqual(rid(send(a,'/daily',payload,req_id=nonce3)),owner_batch)
+        self.assertEqual(send(a,'/daily',payload).status_code,400)
+        self.assertEqual(send(a,'/daily',{**common,f'opening_{bim}':'50'}).status_code,400)
+        self.assertEqual(a.get(f'/daily/receipt/{owner_batch}').status_code,200)
+        self.assertEqual(dw.get(f'/daily/receipt/{owner_batch}').status_code,403)
+        self.assertEqual(b.get(f'/daily/receipt/{owner_batch}').status_code,403)
+        self.assertEqual(send(dw,'/daily',{**common,f'opening_{gaza}':'50'}).status_code,400)
+        self.assertEqual(send(dw,'/daily',{**common,'point_id':bp,f'out_{bim}':'1'}).status_code,400)
+        self.assertEqual(send(dw,'/daily',{**common,f'out_{bw}':'1'}).status_code,400)
+        self.assertEqual(send(dw,'/daily',{**common,'day':'2020-01-01',f'out_{bim}':'1'}).status_code,400)
+        self.assertEqual(send(a,'/daily',{**common,f'opening_{gaza}':'100',f'out_{click}':'5000'}).status_code,400)
+        with app.connect() as c:
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_batches WHERE org_id=?',(oid,)).fetchone()[0],1)
+            state,cash,owed=app.wallet_state(c,oid,pp)
+            self.assertEqual((state[bim],state[sed],cash,owed),(56000,24000,100800,0))
+            self.assertNotIn(gaza,state); self.assertNotIn(click,state)
+        # Another employee may aggregate only their own activity.
+        worker_payload={**common,f'out_{bim}':'30',f'in_{bim}':'20',f'fee_{bim}':'1',f'out_{sed}':'10',f'in_{sed}':'20',f'fee_{sed}':'2'}
+        worker_batch=rid(send(dw,'/daily',worker_payload))
+        self.assertEqual(dw.get(f'/daily/receipt/{worker_batch}').status_code,200)
+        self.assertEqual(w1.get(f'/daily/receipt/{worker_batch}').status_code,403)
+        self.assertEqual(send(dw,'/daily',worker_payload).status_code,400)
+        self.assertEqual(send(dw,'/entry',{'wallet_id':bim,'kind':'cashin','amount':'1','fee':'0'}).status_code,400)
+        self.assertEqual(send(dw,'/daily',{**common,f'in_{gaza}':'1'}).status_code,400)
+        with app.connect() as c:
+            _,pts,_,details=app.financial_report(c,oid,app.today())
+            self.assertEqual([pts[pp][k] for k in ('cash','float','day_in','day_out','day_rev')],[101100,80000,16000,16000,1100])
+            self.assertEqual([details[pp,bim][k] for k in ('float','day_in','day_out','day_rev')],[57000,6000,13000,600])
+            self.assertEqual([details[pp,sed][k] for k in ('float','day_in','day_out','day_rev')],[23000,10000,3000,500])
+            worker_item=c.execute("SELECT l.id FROM ledger l JOIN daily_batch_items i ON i.org_id=l.org_id AND i.ledger_id=l.id WHERE i.batch_id=? AND l.wallet_id=?",(worker_batch,bim)).fetchone()[0]
+        self.assertIn('تفاصيل الدفعة اليومية',dw.get(f'/receipt/{worker_item}').text)
+        self.assertIn('Daily_withdrawal_MRU',a.get('/export').text)
+        self.assertEqual(send(dw,f'/reverse/{worker_item}',{'note':'forged'},'/daily').status_code,403)
+        rid(send(a,f'/reverse/{worker_item}',{'note':'Correct worker batch'}))
+        with app.connect() as c:
+            _,_,_,details=app.financial_report(c,oid,app.today())
+            self.assertEqual([details[pp,bim][k] for k in ('float','day_in','day_out','day_rev')],[56000,4000,10000,500])
+        self.assertIn('معكوس',dw.get(f'/daily/receipt/{worker_batch}').text)
+        # A reversal of an aggregate posted on the prior day contributes its
+        # signed totals today, while the original remains in the previous day.
+        with app.transaction() as c:
+            original_time=c.execute('SELECT created FROM ledger WHERE id=?',(worker_item,)).fetchone()[0]
+            c.execute('UPDATE ledger SET created=? WHERE id=?',(previous+' 15:00:00',worker_item))
+        with app.connect() as c:
+            _,_,_,details=app.financial_report(c,oid,app.today())
+            _,_,_,prior_details=app.financial_report(c,oid,previous)
+            self.assertEqual([details[pp,bim][k] for k in ('float','day_in','day_out','day_rev')],[56000,2000,7000,400])
+            self.assertEqual([prior_details[pp,bim][k] for k in ('day_in','day_out','day_rev')],[2000,3000,100])
+        with app.transaction() as c: c.execute('UPDATE ledger SET created=? WHERE id=?',(original_time,worker_item))
+        rid(send(dw,'/entry',{'wallet_id':bim,'kind':'cashin','amount':'10','fee':'1'}))
+        self.assertEqual(send(dw,'/daily',{**common,f'out_{bim}':'2'}).status_code,400)
+        # Two simultaneous submissions, from separate sessions of the same
+        # employee with different nonces, cannot both enter today's total.
+        dw2=TestClient(app.app,follow_redirects=False); login(dw2,'alpha','dailyworker')
+        def daily_once(client):
+            return send(client,'/daily',{**common,f'out_{click}':'10',f'fee_{click}':'1'}).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(daily_once,[dw,dw2])),[303,400])
+        with app.connect() as c:
+            _,_,_,details=app.financial_report(c,oid,app.today())
+            self.assertEqual([details[pp,click][k] for k in ('float','day_out','day_rev')],[1000,1000,100])
+        self.assertEqual(send(admin,admin_path,{'action':'suspend','reason':'Test batch lock'}).status_code,303)
+        self.assertEqual(dw.get('/daily').headers.get('location'),'/login')
+
     def test_previous_schema_migration(self):
         # Previous release did not have subscription columns; existing accounts stay active.
         old=app.DB; old_url=app.DATABASE_URL
