@@ -92,6 +92,13 @@ class IntegrationTests(unittest.TestCase):
         login(a,'ALPHA','ADMIN'); login(b,'beta','admin')
         self.assertEqual(a.get('/platform').headers.get('location'),'/platform/login')
         self.assertEqual(a.post(f"/platform/org/{orgs['alpha']}",data={'action':'suspend','reason':'forged'}).headers.get('location'),'/platform/login')
+        # Transaction recording is hidden until the institution turns it on.
+        for client in (a,b):
+            self.assertNotIn('href="/entry"',client.get('/').text)
+            for path in ('/entry','/daily','/funding'): self.assertEqual(client.get(path).status_code,400,path)
+            self.assertEqual(send(client,'/entry',{'kind':'cashin','amount':'1'},'/management').status_code,400)
+            self.assertEqual(send(client,'/management',{'action':'transactions','enabled':'1'}).status_code,303)
+            self.assertIn('href="/entry"',client.get('/').text)
         for client,point in [(a,'Alpha Branch'),(b,'Beta Branch')]:
             self.assertEqual(send(client,'/management',{'action':'point','name':point}).status_code,303)
         with app.connect() as c:
@@ -342,6 +349,107 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(send(admin,admin_path,{'action':'suspend','reason':'Test batch lock'}).status_code,303)
         self.assertEqual(dw.get('/daily').headers.get('location'),'/login')
 
+    def test_daily_register_and_points(self):
+        a=signup('gamma','Gamma Institute')
+        with app.transaction() as c:
+            oid=c.execute("SELECT id FROM organizations WHERE code='gamma'").fetchone()[0]
+            c.execute("UPDATE organizations SET status='active' WHERE id=?",(oid,))
+            main=c.execute('SELECT id FROM points WHERE org_id=?',(oid,)).fetchone()[0]
+            ws={r['name']:r['id'] for r in c.execute('SELECT id,name FROM wallets WHERE org_id=?',(oid,))}
+            other=c.execute('SELECT id FROM points WHERE org_id<>?',(oid,)).fetchone()
+        login(a,'gamma','admin')
+        self.assertEqual(a.get('/').status_code,200)
+        self.assertEqual(send(a,'/management',{'action':'worker','point_id':main,'name':'Gamma Worker','username':'worker','password':PW}).status_code,303)
+        w=TestClient(app.app,follow_redirects=False); login(w,'gamma','worker')
+        self.assertEqual(w.get('/').headers['location'],'/register')
+        self.assertNotIn('href="/entry"',w.get('/register').text)
+        day=app.today(); yday=(dt.date.fromisoformat(day)-dt.timedelta(days=1)).isoformat()
+        bank,sed=ws['Bankily'],ws['Sedad']
+        base={'point_id':main,'day':day}
+        def save(cli,data,**k): return send(cli,'/register',{'version':hidden(cli.get(f"/register?point_id={main}&day={data.get('day',day)}"),'version'),**base,**data},**k)
+        # Yesterday's closing (entered by the owner) becomes today's suggested opening.
+        self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500',f'profit_{bank}':'7'}).status_code,303)
+        self.assertEqual(send(w,'/register',{**base,'version':'1','day':yday,'cash_open':'1'}).status_code,400)
+        page=w.get('/register').text
+        self.assertIn('<div class="fixed" title="من إغلاق اليوم السابق">1,000.00</div>',page)
+        self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
+        # Morning: opening only, by the worker, with a person leaving money.
+        nonce=secrets.token_urlsafe(24)
+        morning={f'open_{bank}':'1',f'open_{sed}':'200','cash_open':'500','newname_1':'Person One','newphone_1':'22','newleft_1':'300'}
+        self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
+        self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
+        with app.connect() as c:
+            person=c.execute('SELECT id FROM people WHERE org_id=?',(oid,)).fetchone()[0]
+            self.assertEqual(app.balances(c,oid,main,None,person),(30000,0,30000))
+            sheet=c.execute(app.SHEET_SQL+' AND s.day=? GROUP BY s.id,p.id',(oid,day)).fetchone()
+            self.assertFalse(app.sheet_closed(sheet)); self.assertEqual(sheet['w_open'],120000)
+        self.assertIn('في انتظار الإغلاق',a.get('/').text)
+        # Rejected as a whole: worker payout, stale page, foreign wallet, future day, overdrawn person.
+        evening={f'open_{bank}':'1000',f'close_{bank}':'900',f'profit_{bank}':'15',f'open_{sed}':'200',f'close_{sed}':'250',f'profit_{sed}':'5','cash_open':'500','cash_close':'770'}
+        future=(dt.date.fromisoformat(day)+dt.timedelta(days=1)).isoformat()
+        for cli,bad in [(w,{**evening,f'took_{person}':'1'}),(a,{**evening,'version':'0'}),(a,{**evening,'open_999999':'1'}),(a,{**evening,'day':future}),(a,{**evening,f'took_{person}':'301'}),(a,{**evening,'day':yday,f'left_{person}':'5'}),(a,{f'close_{sed}':'5'})]:
+            r=send(cli,'/register',{**base,'version':'1',**bad}); self.assertEqual(r.status_code,400,bad)
+        self.assertEqual(save(a,{**evening,f'took_{person}':'100'}).status_code,303)
+        with app.connect() as c:
+            self.assertEqual(app.balances(c,oid,main,None,person)[2],20000)
+            sheet=app.latest_sheets(c,oid)[0]
+            self.assertTrue(app.sheet_closed(sheet)); self.assertEqual([sheet[k] for k in ('w_open','w_close','profit','cash_close')],[120000,115000,2000,77000])
+            row=app.people_day(c,oid,main,day)[0]
+            self.assertEqual([row[k] for k in ('before_day','left_in','taken')],[0,30000,10000])
+            self.assertEqual(app.sheet_profit(c,oid,day,day),2000)
+        # (1150+770)-(1200+500)=220; less 200 net deposits = 20 = recorded profit.
+        text=a.get('/register').text
+        self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('Person One',text)
+        self.assertNotIn('مراجعة اليوم',w.get('/register').text); self.assertNotIn('took_',w.get('/register').text)
+        # Expenses explain a lower closing cash; the profit itself is untouched.
+        spent={**evening,'cash_close':'730','expname_1':'كهرباء','expamount_1':'30','expname_3':'نقل','expamount_3':'10'}
+        self.assertEqual(save(w,{**evening,'expname_1':'بلا مبلغ'}).status_code,400)
+        self.assertEqual(save(w,spent).status_code,303)
+        text=a.get('/register').text
+        self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('كهرباء',text)
+        self.assertNotIn('صافي الربح',text); self.assertNotIn('الصافي',a.get('/').text)  # shown, never deducted
+        self.assertEqual(save(w,{**spent,'expname_3':'','expamount_3':''}).status_code,303)
+        with app.connect() as c: self.assertEqual((app.sheet_expenses(c,oid,day,day),app.latest_sheets(c,oid)[0]['expenses']),(3000,3000))
+        # Four separate totals: capital 1150+730, profit 20+7, expenses 30, deposits 200.
+        home=a.get('/').text
+        for label,value in (('رأس المال','1,880.00'),('مجموع الربح','27.00'),('مجموع التكاليف','30.00'),('مجموع الودائع','200.00')):
+            self.assertRegex(home,f'<span>{label}</span><strong>{value} ')
+        self.assertIn('<td>1,880.00</td><td>27.00</td><td>30.00</td><td>200.00</td>',home)
+        # Correcting yesterday's closing corrects today's opening, for this point only.
+        self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1010','cash_open':'400'}).status_code,303)
+        self.assertIn('لم يُغلق بالكامل',a.get('/register').text)
+        with app.connect() as c:
+            s=app.latest_sheets(c,oid)[0]; self.assertEqual((s['w_open'],s['cash_open']),(121000,40000))
+        self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500'}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Second'}).status_code,303)
+        with app.connect() as c:
+            second=c.execute("SELECT id FROM points WHERE org_id=? AND name='Second'",(oid,)).fetchone()[0]
+            self.assertEqual(app.latest_sheets(c,oid)[0]['w_open'],120000)
+            self.assertEqual(app.carried_balances(c,oid,second,day),({},None,False))
+        # Points: delete, restore, tenant isolation and preserved history.
+        if other: self.assertEqual(send(a,'/management',{'action':'point_delete','id':other[0]}).status_code,400)
+        self.assertEqual(send(w,'/management',{'action':'point_delete','id':main},'/register').status_code,403)
+        self.assertEqual(send(a,'/management',{'action':'point_delete','id':main}).status_code,400)
+        self.assertEqual(save(a,{**evening,f'took_{person}':'200'}).status_code,303)
+        self.assertEqual(a.get(f'/point/{main}/delete').status_code,200)
+        self.assertEqual(send(a,'/management',{'action':'point_delete','id':main}).status_code,303)
+        self.assertEqual(w.get('/register').headers['location'],'/login')
+        self.assertIn('Second',a.get('/register').text)
+        for path in ('/','/management','/deposits','/ledger'): self.assertEqual(a.get(path).status_code,200,path)
+        with app.connect() as c:
+            wid=c.execute("SELECT id FROM users WHERE org_id=? AND role='worker'",(oid,)).fetchone()[0]
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_sheets WHERE org_id=?',(oid,)).fetchone()[0],2)
+        self.assertEqual(send(a,'/management',{'action':'toggle','user_id':wid}).status_code,400)
+        # Adding the same name brings the point back with its history.
+        self.assertEqual(send(a,'/management',{'action':'point','name':'النقطة الرئيسية'}).status_code,303)
+        self.assertIn('الربح المسجل',a.get(f'/register?point_id={main}').text)
+        self.assertEqual(send(a,'/management',{'action':'toggle','user_id':wid}).status_code,303); login(w,'gamma','worker')
+        # A point without any record is really removed.
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Unused'}).status_code,303)
+        with app.connect() as c: unused=c.execute("SELECT id FROM points WHERE org_id=? AND name='Unused'",(oid,)).fetchone()[0]
+        self.assertEqual(send(a,'/management',{'action':'point_delete','id':unused}).status_code,303)
+        with app.connect() as c: self.assertIsNone(c.execute('SELECT 1 FROM points WHERE id=?',(unused,)).fetchone())
+
     def test_previous_schema_migration(self):
         # Previous release did not have subscription columns; existing accounts stay active.
         old=app.DB; old_url=app.DATABASE_URL
@@ -354,7 +462,7 @@ class IntegrationTests(unittest.TestCase):
                 app.initdb(); app.initdb()
                 with app.connect() as c:
                     o=c.execute("SELECT * FROM organizations WHERE code='old'").fetchone()
-                    self.assertEqual(o['status'],'active'); self.assertIsNone(o['subscription_until'])
+                    self.assertEqual(o['status'],'active'); self.assertIsNone(o['subscription_until']); self.assertEqual(o['tx_enabled'],0)
                     self.assertEqual({r[0] for r in c.execute('SELECT name FROM wallets WHERE org_id=?',(o['id'],))},set(app.DEFAULT_WALLETS))
             finally: app.DB=old; app.DATABASE_URL=old_url
 
