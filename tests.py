@@ -45,6 +45,9 @@ def send(cli,path,data,formpath=None,req_id=None):
     token=hidden(page,'csrf')
     return cli.post(path,data={'csrf':token,'request_id':req_id or secrets.token_urlsafe(24),**data})
 
+def wallet_ids(code):
+    with app.connect() as c: return [r[0] for r in c.execute('SELECT w.id FROM wallets w JOIN organizations o ON o.id=w.org_id WHERE o.code=? ORDER BY w.id',(code,))]
+
 def rid(response):
     assert response.status_code==303,response.text
     return int(response.headers['location'].split('/')[-1])
@@ -100,7 +103,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(send(client,'/management',{'action':'transactions','enabled':'1'}).status_code,303)
             self.assertIn('href="/entry"',client.get('/').text)
         for client,point in [(a,'Alpha Branch'),(b,'Beta Branch')]:
-            self.assertEqual(send(client,'/management',{'action':'point','name':point}).status_code,303)
+            self.assertEqual(send(client,'/management',{'action':'point','name':point,'wallet':wallet_ids('alpha' if client is a else 'beta')}).status_code,303)
         with app.connect() as c:
             orgs={r['code']:r['id'] for r in c.execute('SELECT * FROM organizations')}
             ap=c.execute('SELECT id FROM points WHERE org_id=? AND name=?',(orgs['alpha'],'Alpha Branch')).fetchone()[0]
@@ -160,19 +163,21 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual([total[k] for k in ('day_in','day_out','day_rev','day_deposit','day_refund')],[10000,1000,600,30000,0])
             self.assertEqual([wallets[aw][k] for k in ('float','day_in','day_out','day_rev')],[71000,10000,1000,600])
             self.assertEqual(details[ap,aw]['day_rev'],600)
-            self.assertEqual(points[ap]['liability'],30000)
+            # The deposit is held by the institution, not in the point's cash box.
+            self.assertEqual((points[ap]['liability'],points[ap]['cash'],total['cash']),(0,109600,139600))
             self.assertEqual(len(wallets),6)
             self.assertTrue(all(r['float']==0 and r['day_rev']==0 for wid,r in wallets.items() if wid!=aw))
             bt,_,bw_report,_=app.financial_report(c,orgs['beta'],app.today())
             self.assertEqual((bt['day_deposit'],bw_report[bw]['day_out'],bw_report[bw]['day_rev']),(10000,5000,200))
-        self.assertIn('رأس المال',a.get('/').text)
-        self.assertIn('1,010.00',a.get('/').text)
+        self.assertIn('رأس مال المؤسسة',a.get('/').text)
+        self.assertIn('710.00',a.get('/').text)
         self.assertIn('الحركة اليومية للمحافظ',a.get('/').text)
         self.assertIn('Gaza pay',a.get('/').text)
-        self.assertIn('حساب الودائع النقدية',a.get('/deposits').text)
-        self.assertNotIn('حساب الودائع النقدية',w1.get('/deposits').text)
-        self.assertNotIn('صرف وديعة نقدية لصاحبها',w1.get('/deposits').text)
-        self.assertEqual(send(a,'/management',{'action':'wallet','name':'CLICK'}).status_code,400)
+        self.assertIn('حساب ودائع المؤسسة',a.get('/deposits').text)
+        self.assertNotIn('حساب ودائع المؤسسة',w1.get('/deposits').text)
+        self.assertNotIn('صرف وديعة لصاحبها',w1.get('/deposits').text)
+        self.assertNotIn('إضافة نوع محفظة',a.get('/management').text)
+        self.assertEqual(send(a,'/management',{'action':'wallet','name':'Extra'}).status_code,400)
         with app.connect() as c:
             click=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='Click'",(orgs['beta'],)).fetchone()[0]
         rid(send(b,'/funding',{'point_id':bp,'kind':'wallet_add','wallet_id':click,'amount':'250','note':'Click opening'}))
@@ -268,7 +273,7 @@ class IntegrationTests(unittest.TestCase):
             self.assertEqual(tuple(c.execute('SELECT SUM(cash),SUM(float),SUM(liability),SUM(revenue) FROM ledger WHERE org_id=?',(oid,)).fetchone()),(30500,170000,20000,500))
 
         # Daily batches: a new branch with opening balances and manual totals.
-        self.assertEqual(send(a,'/management',{'action':'point','name':'Daily Branch'}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Daily Branch','wallet':wallet_ids('alpha')}).status_code,303)
         with app.connect() as c:
             pp=c.execute("SELECT id FROM points WHERE org_id=? AND name='Daily Branch'",(oid,)).fetchone()[0]
             ws={r['name']:r['id'] for r in c.execute('SELECT id,name FROM wallets WHERE org_id=?',(oid,))}
@@ -379,34 +384,37 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
         # Morning: opening only, by the worker, with a person leaving money.
         nonce=secrets.token_urlsafe(24)
-        morning={f'open_{bank}':'1',f'open_{sed}':'200','cash_open':'500','newname_1':'Person One','newphone_1':'22','newleft_1':'300'}
+        morning={f'open_{bank}':'1',f'open_{sed}':'200','cash_open':'500'}
         self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
         self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
+        rid(send(w,'/deposits',{'name':'Person One','phone':'22','amount':'300'}))
         with app.connect() as c:
-            person=c.execute('SELECT id FROM people WHERE org_id=?',(oid,)).fetchone()[0]
-            self.assertEqual(app.balances(c,oid,main,None,person),(30000,0,30000))
+            person=c.execute('SELECT id FROM people WHERE org_id=?',(oid,)).fetchone()[0]; box=app.deposit_box_id(c,oid)
+            self.assertEqual(app.balances(c,oid,box,None,person),(30000,0,30000)); self.assertEqual(app.balances(c,oid,main)[0],0)
             sheet=c.execute(app.SHEET_SQL+' AND s.day=? GROUP BY s.id,p.id',(oid,day)).fetchone()
             self.assertFalse(app.sheet_closed(sheet)); self.assertEqual(sheet['w_open'],120000)
         self.assertIn('في انتظار الإغلاق',a.get('/').text)
         # Rejected as a whole: worker payout, stale page, foreign wallet, future day, overdrawn person.
-        evening={f'open_{bank}':'1000',f'close_{bank}':'900',f'profit_{bank}':'15',f'open_{sed}':'200',f'close_{sed}':'250',f'profit_{sed}':'5','cash_open':'500','cash_close':'770'}
+        evening={f'open_{bank}':'1000',f'close_{bank}':'900',f'profit_{bank}':'15',f'open_{sed}':'200',f'close_{sed}':'250',f'profit_{sed}':'5','cash_open':'500','cash_close':'570'}
         future=(dt.date.fromisoformat(day)+dt.timedelta(days=1)).isoformat()
-        for cli,bad in [(w,{**evening,f'took_{person}':'1'}),(a,{**evening,'version':'0'}),(a,{**evening,'open_999999':'1'}),(a,{**evening,'day':future}),(a,{**evening,f'took_{person}':'301'}),(a,{**evening,'day':yday,f'left_{person}':'5'}),(a,{f'close_{sed}':'5'})]:
+        for cli,bad in [(w,{**evening,f'took_{person}':'1'}),(a,{**evening,'version':'0'}),(a,{**evening,'open_999999':'1'}),(a,{**evening,'day':future}),(a,{**evening,'newname_1':'Old page','newleft_1':'5'}),(a,{f'close_{sed}':'5'})]:
             r=send(cli,'/register',{**base,'version':'1',**bad}); self.assertEqual(r.status_code,400,bad)
-        self.assertEqual(save(a,{**evening,f'took_{person}':'100'}).status_code,303)
+        self.assertEqual(save(a,evening).status_code,303)
+        self.assertEqual(send(a,'/refund',{'person_id':person,'amount':'301','note':'x'},'/deposits').status_code,400)
+        rid(send(a,'/refund',{'person_id':person,'amount':'100','note':'x'},'/deposits'))
         with app.connect() as c:
-            self.assertEqual(app.balances(c,oid,main,None,person)[2],20000)
+            self.assertEqual(app.balances(c,oid,box,None,person)[2],20000)
             sheet=app.latest_sheets(c,oid)[0]
-            self.assertTrue(app.sheet_closed(sheet)); self.assertEqual([sheet[k] for k in ('w_open','w_close','profit','cash_close')],[120000,115000,2000,77000])
-            row=app.people_day(c,oid,main,day)[0]
+            self.assertTrue(app.sheet_closed(sheet)); self.assertEqual([sheet[k] for k in ('w_open','w_close','profit','cash_close')],[120000,115000,2000,57000])
+            row=app.people_day(c,oid,box,day)[0]
             self.assertEqual([row[k] for k in ('before_day','left_in','taken')],[0,30000,10000])
             self.assertEqual(app.sheet_profit(c,oid,day,day),2000)
-        # (1150+770)-(1200+500)=220; less 200 net deposits = 20 = recorded profit.
+        # (1150+570)-(1200+500)=20 = recorded profit; deposits play no part.
         text=a.get('/register').text
-        self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('Person One',text)
-        self.assertNotIn('مراجعة اليوم',w.get('/register').text); self.assertNotIn('took_',w.get('/register').text)
+        self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertNotIn('Person One',text)
+        self.assertNotIn('مراجعة اليوم',w.get('/register').text)
         # Expenses explain a lower closing cash; the profit itself is untouched.
-        spent={**evening,'cash_close':'730','expname_1':'كهرباء','expamount_1':'30','expname_3':'نقل','expamount_3':'10'}
+        spent={**evening,'cash_close':'530','expname_1':'كهرباء','expamount_1':'30','expname_3':'نقل','expamount_3':'10'}
         self.assertEqual(save(w,{**evening,'expname_1':'بلا مبلغ'}).status_code,400)
         self.assertEqual(save(w,spent).status_code,303)
         text=a.get('/register').text
@@ -414,14 +422,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertNotIn('صافي الربح',text); self.assertNotIn('الصافي',a.get('/').text)  # shown, never deducted
         self.assertEqual(save(w,{**spent,'expname_3':'','expamount_3':''}).status_code,303)
         with app.connect() as c: self.assertEqual((app.sheet_expenses(c,oid,day,day),app.latest_sheets(c,oid)[0]['expenses']),(3000,3000))
-        # Four separate totals: capital 1150+730, profit 20+7, expenses 30, deposits 200.
+        # Point capital = wallets 1150 + box 530 = 1680. Institution = 1680 + deposits 200.
         home=a.get('/').text
-        for label,value in (('رأس المال','1,880.00'),('مجموع الربح','27.00'),('مجموع التكاليف','30.00'),('مجموع الودائع','200.00')):
+        for label,value in (('رأس مال المؤسسة','1,880.00'),('مجموع الربح','27.00'),('مجموع التكاليف','30.00'),('مجموع الودائع','200.00')):
             self.assertRegex(home,f'<span>{label}</span><strong>{value} ')
-        self.assertIn('<td>1,880.00</td><td>27.00</td><td>30.00</td><td>200.00</td>',home)
+        self.assertIn('<td>1,150.00</td><td>530.00</td><td>1,680.00</td><td>27.00</td><td>30.00</td>',home)
+        with app.connect() as c: self.assertEqual(app.point_capital(c,oid,main),(115000,53000))
         # Day details by date: read-only, owner only, one point or all, own tenant.
         found=a.get(f'/days?day={day}').text
-        for part in ('كهرباء','Person One','1,880.00','تعديل هذا اليوم'): self.assertIn(part,found)
+        for part in ('كهرباء','Person One','1,680.00','تعديل هذا اليوم'): self.assertIn(part,found)
+        # Deposits have their own record at the institution; no point screen shows them.
+        for path in (f'/days?day={day}&point={main}',f'/register?point_id={main}',f'/ledger?point={main}'):
+            self.assertNotIn('Person One',a.get(path).text,path)
+        record=a.get('/deposits').text
+        self.assertIn('سجل الودائع',record); self.assertIn('<td>Person One</td><td>300.00</td><td>—</td>',record); self.assertIn('<td>Person One</td><td>—</td><td>100.00</td>',record)
+        self.assertNotIn('سجل الودائع',w.get('/deposits').text)
         self.assertNotIn('رصيد الافتتاح',found); self.assertIn('رصيد الافتتاح',a.get(f'/days?day={yday}&point={main}').text)
         self.assertIn('لا يوجد تسجيل في هذا اليوم',a.get('/days?day=2020-01-01').text)
         self.assertEqual(a.get('/days?day=&point=').status_code,200)
@@ -433,34 +448,99 @@ class IntegrationTests(unittest.TestCase):
         with app.connect() as c:
             s=app.latest_sheets(c,oid)[0]; self.assertEqual((s['w_open'],s['cash_open']),(121000,40000))
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500'}).status_code,303)
-        self.assertEqual(send(a,'/management',{'action':'point','name':'Second'}).status_code,303)
+        # A new point is created with its own wallets and shows only those.
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Second'}).status_code,400)
+        foreign=[x for x in range(1,200) if x not in ws.values()][0]
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Second','wallet':[bank,foreign]}).status_code,400)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Second','wallet':[bank,sed]}).status_code,303)
         with app.connect() as c:
             second=c.execute("SELECT id FROM points WHERE org_id=? AND name='Second'",(oid,)).fetchone()[0]
             self.assertEqual(app.latest_sheets(c,oid)[0]['w_open'],120000)
             self.assertEqual(app.carried_balances(c,oid,second,day),({},None,False))
+        page=a.get(f'/register?point_id={second}').text
+        self.assertIn('Bankily',page); self.assertNotIn('Masrivi',page)
+        two={'point_id':second,'day':day,'version':'0','cash_open':'10',f'open_{bank}':'40'}
+        self.assertEqual(send(a,'/register',{**two,f'open_{ws["BIM"]}':'5'}).status_code,400)
+        self.assertEqual(send(a,'/register',two).status_code,303)
+        choose=lambda *ids:send(a,'/management',{'action':'point_wallets','id':second,'wallet':list(ids)}).status_code
+        # Every screen of the point lists its two wallets and no other.
+        self.assertEqual(send(a,'/management',{'action':'transactions','enabled':'1'}).status_code,303)
+        hidden_ones=[n for n in ws if n not in ('Bankily','Sedad')]
+        for path in ('/register?point_id=','/daily?point_id=','/entry?point_id=','/funding?point_id=','/days?point=','/ledger?point='):
+            text=a.get(path+str(second)).text; self.assertIn('Bankily',text,path)
+            for n in hidden_ones: self.assertNotIn(n,text,path+' '+n)
+        overview=a.get('/').text; overview=overview[overview.index('تفاصيل المحافظ حسب نقطة الخدمة'):]
+        for n in ws: self.assertEqual(f'<td>Second</td><td>{n}</td>' in overview,n in ('Bankily','Sedad'),n)
+        for kind,path in (('cashin','/entry'),('wallet_add','/funding')):
+            self.assertEqual(send(a,path,{'point_id':second,'kind':kind,'wallet_id':ws['BIM'],'amount':'1','fee':'0','note':'x'}).status_code,400)
+        self.assertEqual(a.get('/entry?point_id=x').status_code,400)
+        self.assertEqual(send(a,'/management',{'action':'transactions','enabled':'0'}).status_code,303)
+        self.assertEqual(choose(sed),400)  # Bankily still holds 40 there
+        self.assertEqual(choose(bank,ws['BIM']),303)
+        page=a.get(f'/point/{second}/wallets').text
+        self.assertIn(f'value="{bank}" checked',page); self.assertNotIn(f'value="{sed}" checked',page)
+        self.assertEqual(w.get(f'/point/{second}/wallets').status_code,403)
+        # 1680 + 50 for the points, + 200 deposits counted once.
+        self.assertIn('<td><strong>1,930.00</strong></td>',a.get('/').text)
         # Points: delete, restore, tenant isolation and preserved history.
         if other: self.assertEqual(send(a,'/management',{'action':'point_delete','id':other[0]}).status_code,400)
         self.assertEqual(send(w,'/management',{'action':'point_delete','id':main},'/register').status_code,403)
-        self.assertEqual(send(a,'/management',{'action':'point_delete','id':main}).status_code,400)
-        self.assertEqual(save(a,{**evening,f'took_{person}':'200'}).status_code,303)
         self.assertEqual(a.get(f'/point/{main}/delete').status_code,200)
         self.assertEqual(send(a,'/management',{'action':'point_delete','id':main}).status_code,303)
+        # Deposits outlive the point; its capital leaves the institution's (50+200).
+        self.assertIn('<td><strong>250.00</strong></td>',a.get('/').text)
         self.assertEqual(w.get('/register').headers['location'],'/login')
         self.assertIn('Second',a.get('/register').text)
         for path in ('/','/management','/deposits','/ledger'): self.assertEqual(a.get(path).status_code,200,path)
         with app.connect() as c:
             wid=c.execute("SELECT id FROM users WHERE org_id=? AND role='worker'",(oid,)).fetchone()[0]
-            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_sheets WHERE org_id=?',(oid,)).fetchone()[0],2)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_sheets WHERE org_id=?',(oid,)).fetchone()[0],3)
         self.assertEqual(send(a,'/management',{'action':'toggle','user_id':wid}).status_code,400)
         # Adding the same name brings the point back with its history.
-        self.assertEqual(send(a,'/management',{'action':'point','name':'النقطة الرئيسية'}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'النقطة الرئيسية','wallet':list(ws.values())}).status_code,303)
         self.assertIn('الربح المسجل',a.get(f'/register?point_id={main}').text)
         self.assertEqual(send(a,'/management',{'action':'toggle','user_id':wid}).status_code,303); login(w,'gamma','worker')
         # A point without any record is really removed.
-        self.assertEqual(send(a,'/management',{'action':'point','name':'Unused'}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Unused','wallet':[bank]}).status_code,303)
         with app.connect() as c: unused=c.execute("SELECT id FROM points WHERE org_id=? AND name='Unused'",(oid,)).fetchone()[0]
         self.assertEqual(send(a,'/management',{'action':'point_delete','id':unused}).status_code,303)
         with app.connect() as c: self.assertIsNone(c.execute('SELECT 1 FROM points WHERE id=?',(unused,)).fetchone())
+
+    def test_deposits_move_to_institution(self):
+        # Deposits recorded per point by the previous release, as they were stored.
+        signup('delta','Delta Institute')
+        with app.transaction() as c:
+            oid=c.execute("SELECT id FROM organizations WHERE code='delta'").fetchone()[0]
+            p1=c.execute('SELECT id FROM points WHERE org_id=?',(oid,)).fetchone()[0]
+            p2=c.execute("INSERT INTO points(org_id,name) VALUES(?,'P2') RETURNING id",(oid,)).fetchone()[0]
+            uid=c.execute('SELECT id FROM users WHERE org_id=?',(oid,)).fetchone()[0]
+            wid=c.execute('SELECT id FROM wallets WHERE org_id=? ORDER BY id',(oid,)).fetchone()[0]
+            old='2026-01-05'
+            def row(p,person,kind,cash,liability,reversal=None):
+                return c.execute("INSERT INTO ledger(org_id,point_id,person_id,user_id,kind,amount,cash,float,liability,revenue,created,request_id,reversal_of) VALUES(?,?,?,?,?,?,?,0,?,0,?,?,?) RETURNING id",(oid,p,person,uid,kind,abs(cash),cash,liability,old+' 10:00:00',secrets.token_hex(16),reversal)).fetchone()[0]
+            def who(p,name,phone): return c.execute('INSERT INTO people(org_id,point_id,name,phone) VALUES(?,?,?,?) RETURNING id',(oid,p,name,phone)).fetchone()[0]
+            row(p1,None,'cash_add',50000,0)
+            s1,s2=who(p1,'Same','11'),who(p2,'Same','11'); n1,n2=who(p1,'NoPhone',''),who(p2,'NoPhone','')
+            row(p1,s1,'deposit',30000,30000); back=row(p1,s1,'refund',-10000,-10000); row(p1,s1,'reverse',10000,10000,back)
+            row(p2,s2,'deposit',5000,5000); row(p1,n1,'deposit',100,100); row(p2,n2,'deposit',200,200)
+            sid=c.execute("INSERT INTO daily_sheets(org_id,point_id,day,cash_open,cash_close,created,updated,updated_by,request_id) VALUES(?,?,?,0,80100,?,?,?,'x') RETURNING id",(oid,p1,old,old+' 20:00:00',old+' 20:00:00',uid)).fetchone()[0]
+            c.execute('INSERT INTO daily_sheet_items(org_id,sheet_id,wallet_id,opening,closing,profit) VALUES(?,?,?,0,0,0)',(oid,sid,wid))
+            before=tuple(c.execute('SELECT COUNT(*),SUM(cash),SUM(liability) FROM ledger WHERE org_id=?',(oid,)).fetchone())
+        app.initdb(); app.initdb()
+        with app.connect() as c:
+            box=app.deposit_box_id(c,oid)
+            self.assertEqual(tuple(c.execute('SELECT COUNT(*),SUM(cash),SUM(liability) FROM ledger WHERE org_id=?',(oid,)).fetchone()),before)
+            self.assertEqual([app.wallet_state(c,oid,p)[1:] for p in (p1,p2,box)],[(50000,0),(0,0),(35300,35300)])
+            people={r['name']:app.balances(c,oid,box,None,r['id'])[2] for r in c.execute('SELECT * FROM people WHERE org_id=?',(oid,))}
+            self.assertEqual(people,{'Same':35000,'NoPhone':100,'NoPhone — P2':200})
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM deposit_origins WHERE org_id=?',(oid,)).fetchone()[0],6)
+            # Possible double count is flagged until the box is counted again.
+            self.assertEqual([app.deposits_left_in_box(c,oid,p) for p in (p1,p2)],[30100,0])
+            sheet=c.execute('SELECT * FROM daily_sheets WHERE id=?',(sid,)).fetchone()
+            self.assertEqual(app.old_deposits_net(c,oid,p1,sheet),30100)
+        with app.transaction() as c:
+            c.execute("INSERT INTO daily_sheets(org_id,point_id,day,cash_open,cash_close,created,updated,updated_by,request_id) VALUES(?,?,?,80100,50000,'','9999-01-01 00:00:00',?,'y')",(oid,p1,app.today(),uid))
+            self.assertEqual(app.deposits_left_in_box(c,oid,p1),0)
 
     def test_previous_schema_migration(self):
         # Previous release did not have subscription columns; existing accounts stay active.
