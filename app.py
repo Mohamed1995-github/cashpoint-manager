@@ -160,7 +160,7 @@ def navigation(u):
     if u['tx_enabled']: nav+=[('/entry','تسجيل معاملة','↔'),('/daily','الإدخال اليومي المجمع','▤')]
     if not owner(u): return nav+[('/my-work','عملياتي الخاصة','≡')]
     if u['tx_enabled']: nav.append(('/funding','تمويل الصناديق','＋'))
-    return [('/','الرئيسية','◫')]+nav+[('/ledger','سجل العمليات','≡'),('/management','إدارة النقاط والعمال','⚙')]
+    return [('/','الرئيسية','◫'),nav[0],('/days','تفاصيل الأيام','◷')]+nav[1:]+[('/ledger','سجل العمليات','≡'),('/management','إدارة النقاط والعمال','⚙')]
 TX_OFF='تسجيل المعاملات غير مفعّل. يمكن لمسؤول المؤسسة تفعيله من صفحة الإدارة.'
 def tx_required(c,u):
     if not c.execute('SELECT tx_enabled FROM organizations WHERE id=?',(u['org_id'],)).fetchone()[0]: raise ValueError(TX_OFF)
@@ -606,8 +606,8 @@ def sheet_closed(s): return s['cash_open'] is not None and s['cash_close'] is no
 def optional_money(v): return '—' if v is None else money(v)
 def sheet_status(s): return '<span class="status-badge active">مكتمل</span>' if sheet_closed(s) else '<span class="status-badge pending">في انتظار الإغلاق</span>'
 def sheet_link(s): return f'<a href="/register?point_id={s["point_id"]}&amp;day={enc(s["day"])}">{enc(s["day"])}</a>'
-def sheet_figures(s): return [money(s['w_open']),money(s['w_close']) if not s['pending'] else '—',optional_money(s['cash_open']),optional_money(s['cash_close']),money(s['profit']),money(s['expenses']),sheet_status(s)]
-SHEET_HEADERS=['المحافظ عند الافتتاح','المحافظ عند الإغلاق','النقد عند الافتتاح','النقد عند الإغلاق','ربح اليوم','المصاريف','الحالة']
+def sheet_figures(s): return [money(s['w_close']) if not s['pending'] else '—',optional_money(s['cash_close']),money(s['profit']),money(s['expenses']),sheet_status(s)]
+SHEET_HEADERS=['المحافظ عند الإغلاق','النقد عند الإغلاق','ربح اليوم','المصاريف','الحالة']
 
 def latest_sheets(c,org):
     return c.execute(SHEET_SQL+' AND p.active=1 AND s.day=(SELECT MAX(x.day) FROM daily_sheets x WHERE x.org_id=s.org_id AND x.point_id=s.point_id) GROUP BY s.id,p.id ORDER BY p.name',(org,)).fetchall()
@@ -704,15 +704,22 @@ def register(req:Request):
         carried,carried_cash,unclosed=carried_balances(c,org,p,day)
         opening.update(carried)
         if carried_cash is not None: cash_open=carried_cash
-        def opening_cell(key,label,value,locked):
-            return f'<div class="fixed" title="من إغلاق اليوم السابق">{money(value)}</div>' if locked else sheet_input(key,label,value)
+        # The opening column exists only on the day the point opens. Afterwards the
+        # previous closing is used silently; a wallet or cash box used for the first
+        # time later on gets its one-time opening in a separate small table.
+        first_day=not carried and carried_cash is None; late=[]
+        def opening_cell(key,label,value,known):
+            box=sheet_input(key,'رصيد الافتتاح '+label,value)
+            if first_day: return [box]
+            if not known: late.append([enc(label),box])
+            return []
         rows=[]
         for w,name in opts:
             r=saved.get(w)
-            rows.append([enc(name),opening_cell(f'open_{w}','رصيد الافتتاح '+name,opening.get(w),w in carried),sheet_input(f'close_{w}','رصيد الإغلاق '+name,r['closing'] if r else None),sheet_input(f'profit_{w}','ربح اليوم '+name,r['profit'] if r else None)])
-        rows.append(['النقد الموجود',opening_cell('cash_open','النقد عند الافتتاح',cash_open,carried_cash is not None),sheet_input('cash_close','النقد عند الإغلاق',cash_close),'—'])
+            rows.append([enc(name),*opening_cell(f'open_{w}',name,opening.get(w),w in carried),sheet_input(f'close_{w}','رصيد الإغلاق '+name,r['closing'] if r else None),sheet_input(f'profit_{w}','ربح اليوم '+name,r['profit'] if r else None)])
+        rows.append(['النقد الموجود',*opening_cell('cash_open','النقد الموجود',cash_open,carried_cash is not None),sheet_input('cash_close','النقد عند الإغلاق',cash_close),'—'])
         summary=c.execute(SHEET_SQL+' AND s.id=? GROUP BY s.id,p.id',(org,sheet['id'])).fetchone() if sheet else None
-        if summary: rows.append(['<strong>المجموع المحفوظ</strong>',money(int(summary['w_open'])+(cash_open or 0)),money(int(summary['w_close'])+(cash_close or 0)) if sheet_closed(summary) else '—',money(summary['profit'])])
+        if summary: rows.append(['<strong>المجموع المحفوظ</strong>',*([money(int(summary['w_open'])+(cash_open or 0))] if first_day else []),money(int(summary['w_close'])+(cash_close or 0)) if sheet_closed(summary) else '—',money(summary['profit'])])
         persons=people_day(c,org,p,day,None if owner(u) else u['id'])
         left=sum(int(r['left_in']) for r in persons); taken=sum(int(r['taken']) for r in persons)
         # People: the owner may pay deposits back; workers only receive them and
@@ -734,9 +741,10 @@ def register(req:Request):
                 prows.append([f'<input name="newname_{n}" maxlength="120" placeholder="شخص جديد" aria-label="اسم شخص جديد {n}">',f'<input name="newphone_{n}" maxlength="60" placeholder="اختياري" aria-label="هاتف شخص جديد {n}">']+blank+[sheet_input(f'newleft_{n}',f'ترك شخص جديد {n}')]+(['—'] if owner(u) else []))
         elif prows: prows.append(['<strong>المجموع</strong>','',money(sum(r['before_day'] for r in persons)),money(left),money(taken),money(sum(r['before_day'] for r in persons)+left-taken)])
         stamp=f'آخر حفظ: {enc(sheet["editor"])} · {enc(sheet["updated"])} UTC' if sheet else 'لم يُحفظ بعد'
-        if unclosed: b+='<div class="notice warn">اليوم السابق لم يُغلق بالكامل، لذلك يظهر آخر رصيد معروف في الافتتاح. عند إدخال الإغلاق الناقص يُصحح الافتتاح تلقائياً.</div>'
+        if unclosed: b+='<div class="notice warn">اليوم السابق لم يُغلق بالكامل، لذلك يُحسب هذا اليوم من آخر رصيد معروف. عند إدخال الإغلاق الناقص يُصحح الحساب تلقائياً.</div>'
         b+=f'<form method="post" action="/register">{csrf(u)}<input type="hidden" name="point_id" value="{p}"><input type="hidden" name="day" value="{day}"><input type="hidden" name="version" value="{sheet["version"] if sheet else 0}">'
-        b+=card(f'المحافظ والنقد · {enc(pn)} · <bdi>{day}</bdi>','<div class="daily-grid">'+table(['المحفظة',"رصيد الافتتاح (Ouverture)",'رصيد الإغلاق (Fermeture)','ربح اليوم (Bénéfice)'],rows)+'</div>'+field('ملاحظة','<input name="note" maxlength="250" placeholder="اختياري" value="'+enc(sheet['note'] if sheet else '')+'">'),stamp+' · رصيد الافتتاح يُكتب مرة واحدة عند افتتاح النقطة، ثم يكون إغلاق كل يوم هو افتتاح اليوم التالي تلقائياً. اترك المحفظة غير المستخدمة فارغة.')
+        b+=card(f'المحافظ والنقد · {enc(pn)} · <bdi>{day}</bdi>','<div class="daily-grid">'+table(['المحفظة',*(['رصيد الافتتاح (Ouverture)'] if first_day else []),'رصيد الإغلاق (Fermeture)','ربح اليوم (Bénéfice)'],rows)+'</div>'+field('ملاحظة','<input name="note" maxlength="250" placeholder="اختياري" value="'+enc(sheet['note'] if sheet else '')+'">'),stamp+(' · رصيد الافتتاح يُكتب هذه المرة فقط عند افتتاح النقطة.' if first_day else ' · الافتتاح هو إغلاق اليوم السابق تلقائياً.')+' اترك المحفظة غير المستخدمة فارغة.')
+        if late: b+=card('أول استخدام','<div class="daily-grid">'+table(['المحفظة','رصيد الافتتاح (Ouverture)'],late)+'</div>','لم يُسجل لها رصيد من قبل. اكتب رصيد افتتاحها مرة واحدة عند بدء استخدامها، وإلا اتركها فارغة.')
         expenses=c.execute('SELECT name,amount FROM daily_sheet_expenses WHERE org_id=? AND sheet_id=? ORDER BY id',(org,sheet['id'])).fetchall() if sheet else []
         erows=[[f'<input name="expname_{n}" maxlength="120" placeholder="مثلاً: كهرباء" value="{enc(e[0] if e else "")}" aria-label="اسم المصروف {n}">',sheet_input(f'expamount_{n}',f'مبلغ المصروف {n}',e[1] if e else None)] for n,e in enumerate(list(expenses)+[None]*4,1)]
         if expenses: erows.append(['<strong>مجموع المصاريف</strong>',money(sum(e['amount'] for e in expenses))])
@@ -750,6 +758,54 @@ def register(req:Request):
             history=c.execute(SHEET_SQL+' AND s.point_id=? GROUP BY s.id,p.id ORDER BY s.day DESC LIMIT 31',(org,p)).fetchall()
             b+=card('الأيام المسجلة',table(['اليوم']+SHEET_HEADERS,[[sheet_link(s)]+sheet_figures(s) for s in history]),'آخر 31 يوماً مسجلاً لهذه النقطة.')
     return page(u,'التسجيل اليومي',b,'تم حفظ التسجيل اليومي.' if q.get('saved')=='1' else '')
+
+def day_details(c,org,p,label,active,day):
+    """Read-only record of one point on one day, or None if nothing was recorded."""
+    sheet=c.execute('SELECT s.*,u.name editor FROM daily_sheets s JOIN users u ON u.org_id=s.org_id AND u.id=s.updated_by WHERE s.org_id=? AND s.point_id=? AND s.day=?',(org,p,day)).fetchone()
+    persons=people_day(c,org,p,day)
+    if not sheet and not any(r['moves'] for r in persons): return None
+    b=''
+    if sheet:
+        carried,carried_cash,_=carried_balances(c,org,p,day); first_day=not carried and carried_cash is None
+        items=sorted(c.execute('SELECT i.*,w.name,w.id FROM daily_sheet_items i JOIN wallets w ON w.org_id=i.org_id AND w.id=i.wallet_id WHERE i.org_id=? AND i.sheet_id=?',(org,sheet['id'])).fetchall(),key=wallet_order)
+        def row(name,opening,closing,profit): return [name]+([opening] if first_day else [])+[closing,profit]
+        rows=[row(enc(i['name']),money(i['opening']),optional_money(i['closing']),money(i['profit'])) for i in items]
+        rows.append(row('النقد الموجود',optional_money(sheet['cash_open']),optional_money(sheet['cash_close']),'—'))
+        total=c.execute(SHEET_SQL+' AND s.id=? GROUP BY s.id,p.id',(org,sheet['id'])).fetchone()
+        rows.append(row('<strong>المجموع</strong>',money(int(total['w_open'])+(sheet['cash_open'] or 0)),money(int(total['w_close'])+sheet['cash_close']) if sheet_closed(total) else '—',money(total['profit'])))
+        b+='<h3>المحافظ والنقد '+sheet_status(total)+'</h3>'+table(row('المحفظة','رصيد الافتتاح','رصيد الإغلاق','ربح اليوم'),rows)
+        expenses=c.execute('SELECT name,amount FROM daily_sheet_expenses WHERE org_id=? AND sheet_id=? ORDER BY id',(org,sheet['id'])).fetchall()
+        b+='<h3>المصاريف</h3>'+(table(['اسم المصروف','المبلغ'],[[enc(e['name']),money(e['amount'])] for e in expenses]+[['<strong>المجموع</strong>',money(total['expenses'])]]) if expenses else '<p class="muted">لا توجد مصاريف.</p>')
+        if sheet['note']: b+='<h3>ملاحظة</h3><p>'+enc(sheet['note'])+'</p>'
+    if persons:
+        prows=[[f'<a href="/person/{r["id"]}">{enc(r["name"])}</a>',enc(r['phone'] or '—'),money(r['left_in']),money(r['taken']),money(r['before_day']+r['left_in']-r['taken'])] for r in persons]
+        prows.append(['<strong>المجموع</strong>','']+[money(v) for v in (sum(r['left_in'] for r in persons),sum(r['taken'] for r in persons),sum(r['before_day']+r['left_in']-r['taken'] for r in persons))])
+        b+='<h3>ودائع الأشخاص</h3>'+table(['الاسم','الهاتف','ترك','أخذ','الباقي له نهاية اليوم'],prows)
+    else: b+='<h3>ودائع الأشخاص</h3><p class="muted">لا توجد ودائع.</p>'
+    if active: b+=f'<div class="actions"><a class="secondary" href="/register?point_id={p}&amp;day={day}">تعديل هذا اليوم</a></div>'
+    return card(enc(label),f'<div class="day-details">{b}</div>',f'آخر حفظ: {enc(sheet["editor"])} · <bdi>{enc(sheet["updated"])}</bdi> UTC' if sheet else 'لم يُسجل جدول المحافظ والنقد لهذا اليوم.')
+
+@app.get('/days')
+def days(req:Request):
+    u=current(req)
+    if not owner(u): return forbidden(u) if u else redirect('/login')
+    org=u['org_id']; q=req.query_params
+    with connect() as c:
+        points=c.execute('SELECT id,name,active FROM points WHERE org_id=? ORDER BY active DESC,name',(org,)).fetchall()
+        try:
+            day=register_day(u,q.get('day')); chosen=int(q.get('point') or 0)
+            if chosen and chosen not in [r['id'] for r in points]: raise ValueError('اختر نقطة خدمة صالحة.')
+        except ValueError as e: return failure(u,str(e) if 'invalid literal' not in str(e) else 'اختر نقطة خدمة صالحة.')
+        suffix=f'&amp;point={chosen}' if chosen else ''
+        def step(value,text): return f'<a class="secondary" href="/days?day={value}{suffix}">{text}</a>'
+        date=dt.date.fromisoformat(day)
+        links=step((date-dt.timedelta(days=1)).isoformat(),'اليوم السابق')+(step((date+dt.timedelta(days=1)).isoformat(),'اليوم التالي') if day<today() else '')
+        b=card('البحث بالتاريخ','<form method="get" action="/days" class="actions">'+field('اليوم',f'<input type="date" name="day" value="{day}" max="{today()}" required>')+field('النقطة',filter_select('point',[(r['id'],point_label(r)) for r in points],chosen or ''))+button('بحث')+'</form><div class="actions">'+links+'</div>')
+        found=[x for x in (day_details(c,org,r['id'],point_label(r),r['active'],day) for r in points if chosen in (0,r['id'])) if x]
+        b+=f'<h2 class="section-title">تفاصيل يوم <bdi>{day}</bdi></h2>'+(''.join(found) or '<section class="card"><div class="empty">لا يوجد تسجيل في هذا اليوم.</div></section>')
+        recorded=c.execute(SHEET_SQL+(' AND s.point_id=?' if chosen else '')+' GROUP BY s.id,p.id ORDER BY s.day DESC,p.name LIMIT 60',(org,chosen) if chosen else (org,)).fetchall()
+        b+=card('الأيام المسجلة',table(['اليوم','النقطة']+SHEET_HEADERS,[[f'<a href="/days?day={enc(s["day"])}{suffix}">{enc(s["day"])}</a>',enc(s['point'])]+sheet_figures(s) for s in recorded]),'آخر 60 تسجيلاً. اضغط على اليوم لعرض تفاصيله.')
+    return page(u,'تفاصيل الأيام',b)
 
 @app.post('/register')
 async def register_post(req:Request):

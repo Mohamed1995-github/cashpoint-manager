@@ -371,7 +371,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500',f'profit_{bank}':'7'}).status_code,303)
         self.assertEqual(send(w,'/register',{**base,'version':'1','day':yday,'cash_open':'1'}).status_code,400)
         page=w.get('/register').text
-        self.assertIn('<div class="fixed" title="من إغلاق اليوم السابق">1,000.00</div>',page)
+        # Opening is shown on the point's first day only; a wallet never used
+        # before is offered its one-time opening separately.
+        self.assertNotIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',page); self.assertIn('أول استخدام',page)
+        first=a.get(f'/register?day={yday}').text
+        self.assertIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',first); self.assertNotIn('أول استخدام',first)
         self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
         # Morning: opening only, by the worker, with a person leaving money.
         nonce=secrets.token_urlsafe(24)
@@ -415,6 +419,14 @@ class IntegrationTests(unittest.TestCase):
         for label,value in (('رأس المال','1,880.00'),('مجموع الربح','27.00'),('مجموع التكاليف','30.00'),('مجموع الودائع','200.00')):
             self.assertRegex(home,f'<span>{label}</span><strong>{value} ')
         self.assertIn('<td>1,880.00</td><td>27.00</td><td>30.00</td><td>200.00</td>',home)
+        # Day details by date: read-only, owner only, one point or all, own tenant.
+        found=a.get(f'/days?day={day}').text
+        for part in ('كهرباء','Person One','1,880.00','تعديل هذا اليوم'): self.assertIn(part,found)
+        self.assertNotIn('رصيد الافتتاح',found); self.assertIn('رصيد الافتتاح',a.get(f'/days?day={yday}&point={main}').text)
+        self.assertIn('لا يوجد تسجيل في هذا اليوم',a.get('/days?day=2020-01-01').text)
+        self.assertEqual(a.get('/days?day=&point=').status_code,200)
+        for bad in (f'day={future}','day=x','point=999999','point=x'): self.assertEqual(a.get('/days?'+bad).status_code,400,bad)
+        self.assertEqual(w.get(f'/days?day={yday}').status_code,403)
         # Correcting yesterday's closing corrects today's opening, for this point only.
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1010','cash_open':'400'}).status_code,303)
         self.assertIn('لم يُغلق بالكامل',a.get('/register').text)
