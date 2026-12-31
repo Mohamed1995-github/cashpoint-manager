@@ -249,16 +249,18 @@ def point_id(c,u,f):
     if not p or not c.execute('SELECT 1 FROM points WHERE id=? AND org_id=? AND active=1',(p,u['org_id'])).fetchone(): raise ValueError('اختر نقطة نشطة.')
     return p
 
+def point_tabs(points,p,path,extra=''):
+    """One link per point. A select needs a second click on a button, and until
+    then the form below would still belong to the previous point."""
+    return '<nav class="tabs" aria-label="نقطة الخدمة">'+''.join(f'<a href="{path}?point_id={i}{extra}"'+(' class="on" aria-current="page"' if i==p else '')+f'>{enc(n)}</a>' for i,n in points)+'</nav>'
+
 def point_picker(c,u,path,value):
     """Choose the point first, so that the form below lists only its wallets."""
     points=active_points(c,u) if owner(u) else []
     if owner(u) and not points: raise ValueError('أضف نقطة خدمة من صفحة الإدارة أولاً.')
     try: p=point_id(c,u,{'point_id':value or (points[0][0] if points else '')})
     except TypeError: raise ValueError('اختر نقطة نشطة.')
-    if owner(u):
-        options=''.join(f'<option value="{i}"'+(' selected' if i==p else '')+f'>{enc(n)}</option>' for i,n in points)
-        top=card('نقطة الخدمة',f'<form method="get" action="{path}" class="actions">'+field('اختر النقطة',f'<select name="point_id">{options}</select>')+button('عرض')+'</form>')
-    else: top=''
+    top=card('نقطة الخدمة',point_tabs(points,p,path)) if owner(u) else ''
     name=c.execute('SELECT name FROM points WHERE id=? AND org_id=?',(p,u['org_id'])).fetchone()[0]
     return p,top,f'<input type="hidden" name="point_id" value="{p}">'+field('نقطة الخدمة',f'<div class="fixed">{enc(name)}</div>')
 
@@ -564,8 +566,7 @@ def daily(req:Request):
         state,cash,owed=wallet_state(c,u['org_id'],p) if owner(u) else ({},0,0)
         b=''
         if owner(u):
-            selector='<select name="point_id">'+''.join(f'<option value="{i}"'+(' selected' if i==p else '')+f'>{enc(n)}</option>' for i,n in points)+'</select>'
-            b+=card('نقطة الخدمة','<form method="get" action="/daily" class="actions">'+field('اختر النقطة',selector)+button('عرض')+'</form><p class="muted">صندوق هذه النقطة: '+money(cash-owed)+' MRU · <a href="/funding">تمويل الصندوق والمحافظ</a></p>')
+            b+=card('نقطة الخدمة',point_tabs(points,p,'/daily')+'<p class="muted">صندوق هذه النقطة: '+money(cash-owed)+' MRU · <a href="/funding">تمويل الصندوق والمحافظ</a></p>')
         headers=['المحفظة']
         if owner(u): headers+=['الرصيد الحالي','الرصيد الافتتاحي لأول مرة']
         headers+=['إجمالي السحب (+)','إجمالي الإيداع (−)','العمولات النقدية','حالة التسجيل']
@@ -661,10 +662,15 @@ def daily_receipt(req:Request,bid:int):
 # balances typed by the user (NULL = not entered yet), so a sheet can be opened in
 # the morning and closed in the evening. They never touch the ledger. People's
 # deposits are held by the institution and are not part of any sheet.
+# An empty wallet later removed from its point can no longer be closed, so it must
+# not keep a day waiting.
+WAITING='''i.opening IS NOT NULL AND i.closing IS NULL AND NOT (i.opening=0
+    AND EXISTS (SELECT 1 FROM point_wallets pw WHERE pw.org_id=s.org_id AND pw.point_id=s.point_id)
+    AND NOT EXISTS (SELECT 1 FROM point_wallets pw WHERE pw.org_id=s.org_id AND pw.point_id=s.point_id AND pw.wallet_id=i.wallet_id))'''
 SHEET_SQL="""SELECT s.id,s.point_id,s.day,s.cash_open,s.cash_close,p.name point,
     COALESCE(SUM(i.opening),0) w_open,COALESCE(SUM(i.closing),0) w_close,COALESCE(SUM(i.profit),0) profit,
     COALESCE(SUM(COALESCE(i.closing,i.opening)),0) w_now,
-    COALESCE(SUM(CASE WHEN i.opening IS NOT NULL AND i.closing IS NULL THEN 1 ELSE 0 END),0) pending,
+    COALESCE(SUM(CASE WHEN """+WAITING+""" THEN 1 ELSE 0 END),0) pending,
     COALESCE((SELECT SUM(e.amount) FROM daily_sheet_expenses e WHERE e.org_id=s.org_id AND e.sheet_id=s.id),0) expenses
     FROM daily_sheets s JOIN points p ON p.org_id=s.org_id AND p.id=s.point_id
     LEFT JOIN daily_sheet_items i ON i.org_id=s.org_id AND i.sheet_id=s.id
@@ -699,7 +705,7 @@ def carried_balances(c,org,p,day):
     Returns ({wallet: amount}, cash or None, names of figures whose previous day
     has not been closed, for which the last known opening is carried instead).
     """
-    rows=c.execute("""SELECT i.wallet_id,i.opening,i.closing FROM daily_sheet_items i
+    rows=c.execute("""SELECT i.wallet_id,i.opening,i.closing,CASE WHEN """+WAITING+""" THEN 1 ELSE 0 END waiting FROM daily_sheet_items i
         JOIN daily_sheets s ON s.org_id=i.org_id AND s.id=i.sheet_id
         JOIN (SELECT x.wallet_id,MAX(y.day) last_day FROM daily_sheet_items x JOIN daily_sheets y ON y.org_id=x.org_id AND y.id=x.sheet_id
               WHERE y.org_id=? AND y.point_id=? AND y.day<? GROUP BY x.wallet_id) latest
@@ -708,7 +714,7 @@ def carried_balances(c,org,p,day):
     wallets={r['wallet_id']:r['opening'] if r['closing'] is None else r['closing'] for r in rows}
     last=c.execute('SELECT cash_open,cash_close FROM daily_sheets WHERE org_id=? AND point_id=? AND day<? AND cash_open IS NOT NULL ORDER BY day DESC LIMIT 1',(org,p,day)).fetchone()
     cash=None if not last else last['cash_open'] if last['cash_close'] is None else last['cash_close']
-    return wallets,cash,any(r['closing'] is None for r in rows) or bool(last and last['cash_close'] is None)
+    return wallets,cash,any(r['waiting'] for r in rows) or bool(last and last['cash_close'] is None)
 
 END_OF_TIME='9999-12-31'
 def point_capital(c,org,p):
@@ -788,8 +794,7 @@ def register(req:Request):
         pn=c.execute('SELECT name FROM points WHERE org_id=? AND id=?',(org,p)).fetchone()[0]
         opts=point_wallets(c,u,p); b=''
         if owner(u):
-            selector='<select name="point_id">'+''.join(f'<option value="{i}"'+(' selected' if i==p else '')+f'>{enc(n)}</option>' for i,n in points)+'</select>'
-            b+=card('النقطة واليوم','<form method="get" action="/register" class="actions">'+field('النقطة',selector)+field('اليوم',f'<input type="date" name="day" value="{day}" max="{today()}">')+button('عرض')+'</form>')
+            b+=card('النقطة واليوم',point_tabs(points,p,'/register',f'&amp;day={day}')+'<p class="muted">محافظ هذه النقطة: '+enc('، '.join(n for _,n in opts))+f' · <a href="/point/{p}/wallets">تعديل المحافظ</a></p><form method="get" action="/register" class="actions"><input type="hidden" name="point_id" value="{p}">'+field('اليوم',f'<input type="date" name="day" value="{day}" max="{today()}">')+button('عرض')+'</form>')
         sheet=c.execute('SELECT s.*,w.name editor FROM daily_sheets s JOIN users w ON w.org_id=s.org_id AND w.id=s.updated_by WHERE s.org_id=? AND s.point_id=? AND s.day=?',(org,p,day)).fetchone()
         saved={}; opening={}; cash_open=cash_close=None
         if sheet:
