@@ -371,7 +371,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500',f'profit_{bank}':'7'}).status_code,303)
         self.assertEqual(send(w,'/register',{**base,'version':'1','day':yday,'cash_open':'1'}).status_code,400)
         page=w.get('/register').text
-        self.assertIn('<div class="fixed" title="من إغلاق اليوم السابق">1,000.00</div>',page)
+        # Opening is shown on the point's first day only; a wallet never used
+        # before is offered its one-time opening separately.
+        self.assertNotIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',page); self.assertIn('أول استخدام',page)
+        first=a.get(f'/register?day={yday}').text
+        self.assertIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',first); self.assertNotIn('أول استخدام',first)
         self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
         # Morning: opening only, by the worker, with a person leaving money.
         nonce=secrets.token_urlsafe(24)
