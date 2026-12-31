@@ -176,7 +176,8 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn('حساب ودائع المؤسسة',a.get('/deposits').text)
         self.assertNotIn('حساب ودائع المؤسسة',w1.get('/deposits').text)
         self.assertNotIn('صرف وديعة لصاحبها',w1.get('/deposits').text)
-        self.assertEqual(send(a,'/management',{'action':'wallet','name':'CLICK'}).status_code,400)
+        self.assertNotIn('إضافة نوع محفظة',a.get('/management').text)
+        self.assertEqual(send(a,'/management',{'action':'wallet','name':'Extra'}).status_code,400)
         with app.connect() as c:
             click=c.execute("SELECT id FROM wallets WHERE org_id=? AND name='Click'",(orgs['beta'],)).fetchone()[0]
         rid(send(b,'/funding',{'point_id':bp,'kind':'wallet_add','wallet_id':click,'amount':'250','note':'Click opening'}))

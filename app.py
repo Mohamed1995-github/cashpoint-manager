@@ -1087,7 +1087,7 @@ def management(req:Request):
     u=current(req)
     if not owner(u): return forbidden(u) if u else redirect('/login')
     with connect() as c:
-        b='<div class="two">'+card('إضافة نقطة خدمة',form(u,'/management', '<input type="hidden" name="action" value="point">'+field('اسم النقطة',input_('name','مثلاً: تسلم زينه'))+wallet_checks(active_wallets(c,u)),'إضافة النقطة'),'اختر المحافظ الموجودة في هذه النقطة.')+card('إضافة نوع محفظة',form(u,'/management','<input type="hidden" name="action" value="wallet">'+field('اسم المحفظة',input_('name','اسم الخدمة')),'إضافة المحفظة'))+'</div>'
+        b=card('إضافة نقطة خدمة',form(u,'/management', '<input type="hidden" name="action" value="point">'+field('اسم النقطة',input_('name','مثلاً: تسلم زينه'))+wallet_checks(active_wallets(c,u)),'إضافة النقطة'),'اختر المحافظ الموجودة في هذه النقطة.')
         b+=card('إنشاء حساب عامل',form(u,'/management','<input type="hidden" name="action" value="worker">'+field('الاسم الكامل',input_('name'))+field('اسم المستخدم',input_('username'))+field('كلمة المرور (12 حرفاً على الأقل)',input_('password',type_='password'))+field('النقطة',select('point_id',active_points(c,u),'اختر النقطة')),'إنشاء الحساب'))
         users=c.execute('SELECT u.id,u.name,u.username,u.active,p.name point FROM users u LEFT JOIN points p ON p.id=u.point_id WHERE u.org_id=? AND role=\'worker\' ORDER BY u.name',(u['org_id'],)).fetchall()
         rows=[]
@@ -1101,7 +1101,7 @@ def management(req:Request):
             prows.append([enc(r['name'])+' <span class="muted">(محذوفة)</span>','—',f'<form method="post" action="/management" class="inline">{csrf(u)}<input type="hidden" name="action" value="point_restore"><input type="hidden" name="id" value="{r["id"]}"><button class="secondary">استرجاع</button></form>'])
         on=u['tx_enabled']
         b+=card('تسجيل المعاملات (اختياري)',f'<p>الحالة: <b>{"مفعّل" if on else "مخفي"}</b></p><form method="post" action="/management">{csrf(u)}<input type="hidden" name="action" value="transactions"><input type="hidden" name="enabled" value="{0 if on else 1}">'+button('إخفاء تسجيل المعاملات' if on else 'تفعيل تسجيل المعاملات')+'</form>','يضيف صفحات المعاملات الفردية والإدخال المجمع وتمويل الصناديق للمسؤول والعمال. الإخفاء لا يحذف أي عملية سابقة.')
-        b+=card('النقاط ومحافظها',table(['النقطة','محافظها','الإجراء'],prows))+card('أنواع المحافظ في المؤسسة','<p>'+enc('، '.join(n for _,n in active_wallets(c,u)))+'</p>','بعد إضافة نوع جديد، أضفه إلى النقاط التي تستعمله من رابط «المحافظ».')
+        b+=card('النقاط ومحافظها',table(['النقطة','محافظها','الإجراء'],prows))+card('أنواع المحافظ في المؤسسة','<p>'+enc('، '.join(n for _,n in active_wallets(c,u)))+'</p>')
     return page(u,'الإدارة',b,req.query_params.get('msg',''))
 
 def point_usage(c,org,p):
@@ -1169,10 +1169,6 @@ async def manage_post(req:Request):
             elif action=='transactions':
                 if f.get('enabled') not in ('0','1'): raise ValueError('الإجراء غير صالح.')
                 c.execute('UPDATE organizations SET tx_enabled=? WHERE id=?',(int(f['enabled']),u['org_id']))
-            elif action=='wallet':
-                name=val(f,'name',100)
-                if c.execute('SELECT 1 FROM wallets WHERE org_id=? AND LOWER(TRIM(name))=LOWER(?)',(u['org_id'],name)).fetchone(): raise ValueError('المحفظة موجودة مسبقاً.')
-                c.execute('INSERT INTO wallets(org_id,name) VALUES(?,?)',(u['org_id'],name))
             elif action=='worker':
                 username=val(f,'username',60); pw=val(f,'password',256)
                 if not re.fullmatch(r'[A-Za-z0-9_.-]{3,60}',username) or len(pw)<12: raise ValueError('اسم المستخدم باللاتينية وكلمة المرور 12 حرفاً على الأقل.')
