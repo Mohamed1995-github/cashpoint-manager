@@ -376,11 +376,12 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500',f'profit_{bank}':'7'}).status_code,303)
         self.assertEqual(send(w,'/register',{**base,'version':'1','day':yday,'cash_open':'1'}).status_code,400)
         page=w.get('/register').text
-        # Opening is shown on the point's first day only; a wallet never used
-        # before is offered its one-time opening separately.
-        self.assertNotIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',page); self.assertIn('أول استخدام',page)
+        # The opening is an empty field on the first day; afterwards it is shown as
+        # the previous closing and cannot be typed, except for a wallet never used.
+        head='<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق'
+        self.assertIn(head,page); self.assertIn('<div class="fixed">1,000.00</div>',page); self.assertIn('<div class="fixed">500.00</div>',page)
         first=a.get(f'/register?day={yday}').text
-        self.assertIn('<th>المحفظة</th><th>رصيد الافتتاح (Ouverture)</th><th>رصيد الإغلاق',first); self.assertNotIn('أول استخدام',first)
+        self.assertIn(head,first); self.assertIn(f'name="open_{bank}"',first); self.assertNotIn('<div class="fixed">',first)
         self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
         # Morning: opening only, by the worker, with a person leaving money.
         nonce=secrets.token_urlsafe(24)
@@ -437,7 +438,7 @@ class IntegrationTests(unittest.TestCase):
         record=a.get('/deposits').text
         self.assertIn('سجل الودائع',record); self.assertIn('<td>Person One</td><td>300.00</td><td>—</td>',record); self.assertIn('<td>Person One</td><td>—</td><td>100.00</td>',record)
         self.assertNotIn('سجل الودائع',w.get('/deposits').text)
-        self.assertNotIn('رصيد الافتتاح',found); self.assertIn('رصيد الافتتاح',a.get(f'/days?day={yday}&point={main}').text)
+        self.assertIn('رصيد الافتتاح',found); self.assertIn('رصيد الافتتاح',a.get(f'/days?day={yday}&point={main}').text)
         self.assertIn('لا يوجد تسجيل في هذا اليوم',a.get('/days?day=2020-01-01').text)
         self.assertEqual(a.get('/days?day=&point=').status_code,200)
         for bad in (f'day={future}','day=x','point=999999','point=x'): self.assertEqual(a.get('/days?'+bad).status_code,400,bad)

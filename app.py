@@ -803,28 +803,23 @@ def register(req:Request):
         carried,carried_cash,unclosed=carried_balances(c,org,p,day)
         opening.update(carried)
         if carried_cash is not None: cash_open=carried_cash
-        # The opening column exists only on the day the point opens. Afterwards the
-        # previous closing is used silently; a wallet or cash box used for the first
-        # time later on gets its one-time opening in a separate small table.
-        first_day=not carried and carried_cash is None; late=[]
+        # The opening is typed once, on the first day of the point (or of a wallet
+        # used later). From then on it is shown as the previous closing, read-only.
+        first_day=not carried and carried_cash is None
         def opening_cell(key,label,value,known):
-            box=sheet_input(key,'رصيد الافتتاح '+label,value)
-            if first_day: return [box]
-            if not known: late.append([enc(label),box])
-            return []
+            return f'<div class="fixed">{money(value)}</div>' if known else sheet_input(key,'رصيد الافتتاح '+label,value)
         rows=[]
         for w,name in opts:
             r=saved.get(w)
-            rows.append([enc(name),*opening_cell(f'open_{w}',name,opening.get(w),w in carried),sheet_input(f'close_{w}','رصيد الإغلاق '+name,r['closing'] if r else None),sheet_input(f'profit_{w}','ربح اليوم '+name,r['profit'] if r else None)])
-        rows.append(['الصندوق',*opening_cell('cash_open','الصندوق',cash_open,carried_cash is not None),sheet_input('cash_close','الصندوق عند الإغلاق',cash_close),'—'])
+            rows.append([enc(name),opening_cell(f'open_{w}',name,opening.get(w),w in carried),sheet_input(f'close_{w}','رصيد الإغلاق '+name,r['closing'] if r else None),sheet_input(f'profit_{w}','ربح اليوم '+name,r['profit'] if r else None)])
+        rows.append(['الصندوق',opening_cell('cash_open','الصندوق',cash_open,carried_cash is not None),sheet_input('cash_close','الصندوق عند الإغلاق',cash_close),'—'])
         summary=c.execute(SHEET_SQL+' AND s.id=? GROUP BY s.id,p.id',(org,sheet['id'])).fetchone() if sheet else None
-        if summary: rows.append(['<strong>المجموع المحفوظ</strong>',*([money(int(summary['w_open'])+(cash_open or 0))] if first_day else []),money(int(summary['w_close'])+(cash_close or 0)) if sheet_closed(summary) else '—',money(summary['profit'])])
+        if summary: rows.append(['<strong>المجموع المحفوظ</strong>',money(int(summary['w_open'])+(cash_open or 0)),money(int(summary['w_close'])+(cash_close or 0)) if sheet_closed(summary) else '—',money(summary['profit'])])
         stamp=f'آخر حفظ: {enc(sheet["editor"])} · {enc(sheet["updated"])} UTC' if sheet else 'لم يُحفظ بعد'
         if unclosed: b+='<div class="notice warn">اليوم السابق لم يُغلق بالكامل، لذلك يُحسب هذا اليوم من آخر رصيد معروف. عند إدخال الإغلاق الناقص يُصحح الحساب تلقائياً.</div>'
         if owner(u) and (x:=deposits_left_in_box(c,org,p)): b+='<div class="notice warn">'+transfer_notice(pn,x)+'</div>'
         b+=f'<form method="post" action="/register">{csrf(u)}<input type="hidden" name="point_id" value="{p}"><input type="hidden" name="day" value="{day}"><input type="hidden" name="version" value="{sheet["version"] if sheet else 0}">'
-        b+=card(f'المحافظ والصندوق · {enc(pn)} · <bdi>{day}</bdi>','<div class="daily-grid">'+table(['المحفظة',*(['رصيد الافتتاح (Ouverture)'] if first_day else []),'رصيد الإغلاق (Fermeture)','ربح اليوم (Bénéfice)'],rows)+'</div>'+field('ملاحظة','<input name="note" maxlength="250" placeholder="اختياري" value="'+enc(sheet['note'] if sheet else '')+'">'),stamp+(' · رصيد الافتتاح يُكتب هذه المرة فقط عند افتتاح النقطة.' if first_day else ' · الافتتاح هو إغلاق اليوم السابق تلقائياً.')+' اترك المحفظة غير المستخدمة فارغة. لا تحسب الودائع في الصندوق؛ فهي مسجلة وحدها في <a href="/deposits">ودائع المؤسسة</a>.')
-        if late: b+=card('أول استخدام','<div class="daily-grid">'+table(['المحفظة','رصيد الافتتاح (Ouverture)'],late)+'</div>','لم يُسجل لها رصيد من قبل. اكتب رصيد افتتاحها مرة واحدة عند بدء استخدامها، وإلا اتركها فارغة.')
+        b+=card(f'المحافظ والصندوق · {enc(pn)} · <bdi>{day}</bdi>','<div class="daily-grid">'+table(['المحفظة','رصيد الافتتاح (Ouverture)','رصيد الإغلاق (Fermeture)','ربح اليوم (Bénéfice)'],rows)+'</div>'+field('ملاحظة','<input name="note" maxlength="250" placeholder="اختياري" value="'+enc(sheet['note'] if sheet else '')+'">'),stamp+(' · رصيد الافتتاح يُكتب هذه المرة فقط عند افتتاح النقطة.' if first_day else ' · رصيد الافتتاح هو إغلاق اليوم السابق تلقائياً، ويُكتب فقط لما يُستخدم لأول مرة.')+' اترك المحفظة غير المستخدمة فارغة. لا تحسب الودائع في الصندوق؛ فهي مسجلة وحدها في <a href="/deposits">ودائع المؤسسة</a>.')
         expenses=c.execute('SELECT name,amount FROM daily_sheet_expenses WHERE org_id=? AND sheet_id=? ORDER BY id',(org,sheet['id'])).fetchall() if sheet else []
         erows=[[f'<input name="expname_{n}" maxlength="120" placeholder="مثلاً: كهرباء" value="{enc(e[0] if e else "")}" aria-label="اسم المصروف {n}">',sheet_input(f'expamount_{n}',f'مبلغ المصروف {n}',e[1] if e else None)] for n,e in enumerate(list(expenses)+[None]*4,1)]
         if expenses: erows.append(['<strong>مجموع المصاريف</strong>',money(sum(e['amount'] for e in expenses))])
@@ -843,9 +838,8 @@ def day_details(c,org,p,label,active,day):
     sheet=c.execute('SELECT s.*,u.name editor FROM daily_sheets s JOIN users u ON u.org_id=s.org_id AND u.id=s.updated_by WHERE s.org_id=? AND s.point_id=? AND s.day=?',(org,p,day)).fetchone()
     if not sheet: return None
     b=''
-    carried,carried_cash,_=carried_balances(c,org,p,day); first_day=not carried and carried_cash is None
     items=sorted(c.execute('SELECT i.*,w.name,w.id FROM daily_sheet_items i JOIN wallets w ON w.org_id=i.org_id AND w.id=i.wallet_id WHERE i.org_id=? AND i.sheet_id=?',(org,sheet['id'])).fetchall(),key=wallet_order)
-    def row(name,opening,closing,profit): return [name]+([opening] if first_day else [])+[closing,profit]
+    def row(name,opening,closing,profit): return [name,opening,closing,profit]
     rows=[row(enc(i['name']),money(i['opening']),optional_money(i['closing']),money(i['profit'])) for i in items]
     rows.append(row('الصندوق',optional_money(sheet['cash_open']),optional_money(sheet['cash_close']),'—'))
     total=c.execute(SHEET_SQL+' AND s.id=? GROUP BY s.id,p.id',(org,sheet['id'])).fetchone()
