@@ -430,6 +430,12 @@ class IntegrationTests(unittest.TestCase):
         # Day details by date: read-only, owner only, one point or all, own tenant.
         found=a.get(f'/days?day={day}').text
         for part in ('كهرباء','Person One','1,680.00','تعديل هذا اليوم'): self.assertIn(part,found)
+        # Deposits have their own record at the institution; no point screen shows them.
+        for path in (f'/days?day={day}&point={main}',f'/register?point_id={main}',f'/ledger?point={main}'):
+            self.assertNotIn('Person One',a.get(path).text,path)
+        record=a.get('/deposits').text
+        self.assertIn('سجل الودائع',record); self.assertIn('<td>Person One</td><td>300.00</td><td>—</td>',record); self.assertIn('<td>Person One</td><td>—</td><td>100.00</td>',record)
+        self.assertNotIn('سجل الودائع',w.get('/deposits').text)
         self.assertNotIn('رصيد الافتتاح',found); self.assertIn('رصيد الافتتاح',a.get(f'/days?day={yday}&point={main}').text)
         self.assertIn('لا يوجد تسجيل في هذا اليوم',a.get('/days?day=2020-01-01').text)
         self.assertEqual(a.get('/days?day=&point=').status_code,200)

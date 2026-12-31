@@ -864,8 +864,9 @@ def days(req:Request):
         links=step((date-dt.timedelta(days=1)).isoformat(),'اليوم السابق')+(step((date+dt.timedelta(days=1)).isoformat(),'اليوم التالي') if day<today() else '')
         b=card('البحث بالتاريخ','<form method="get" action="/days" class="actions">'+field('اليوم',f'<input type="date" name="day" value="{day}" max="{today()}" required>')+field('النقطة',filter_select('point',[(r['id'],point_label(r)) for r in points],chosen or ''))+button('بحث')+'</form><div class="actions">'+links+'</div>')
         found=[x for x in (day_details(c,org,r['id'],point_label(r),r['active'],day) for r in points if chosen in (0,r['id'])) if x]
-        persons=people_day(c,org,deposit_box_id(c,org),day)
-        if found or any(r['moves'] for r in persons): found.append(day_deposits(persons))
+        # Deposits are the institution's: never shown under a single point.
+        persons=[] if chosen else people_day(c,org,deposit_box_id(c,org),day)
+        if persons and found or any(r['moves'] for r in persons): found.append(day_deposits(persons))
         b+=f'<h2 class="section-title">تفاصيل يوم <bdi>{day}</bdi></h2>'+(''.join(found) or '<section class="card"><div class="empty">لا يوجد تسجيل في هذا اليوم.</div></section>')
         recorded=c.execute(SHEET_SQL+(' AND s.point_id=?' if chosen else '')+' GROUP BY s.id,p.id ORDER BY s.day DESC,p.name LIMIT 60',(org,chosen) if chosen else (org,)).fetchall()
         b+=card('الأيام المسجلة',table(['اليوم','النقطة']+SHEET_HEADERS,[[f'<a href="/days?day={enc(s["day"])}{suffix}">{enc(s["day"])}</a>',enc(s['point'])]+sheet_figures(s) for s in recorded]),'آخر 60 تسجيلاً. اضغط على اليوم لعرض تفاصيله.')
@@ -946,6 +947,10 @@ def deposits(req:Request):
                 WHERE a.org_id=? GROUP BY a.id ORDER BY a.name,a.phone""",(u['org_id'],)).fetchall()
             body+=card('أرصدة أصحاب الودائع',table(['الاسم','الهاتف/المعرف','مجموع ما ترك','مجموع ما أخذ','الباقي له','كشف الحساب'],[[enc(r['name']),enc(r['phone']),money(r['left_in']),money(r['taken']),money(r['balance']),f'<a href="/person/{r["id"]}">عرض</a>'] for r in persons]))
             body+=card('صرف وديعة لصاحبها',form(u,'/refund',field('حساب صاحب الوديعة',select('person_id',[(r['id'],f'{r["name"]} — {r["phone"] or "بدون معرف"} — {money(r["balance"])}') for r in persons if r['balance']>0],'اختر صاحب الوديعة'))+field('المبلغ MRU',input_('amount','0.00','number'))+field('مرجع الصرف / السبب',input_('note','مرجع إثبات الصرف')),'صرف الوديعة'),'لمسؤول المؤسسة فقط؛ يُخصم المبلغ من ودائع المؤسسة ولا يمس صندوق أي نقطة.')
+            box=deposit_box_id(c,u['org_id'])
+            moves=get_ledger(c,u,{'point':box},100) if box else []
+            def fix(r): return 'معكوسة' if r['reversed_by'] else 'عكس #'+str(r['reversal_of']) if r['reversal_of'] else f'<a class="danger-link" href="/reverse/{r["id"]}">تصحيح</a>'
+            body+=card('سجل الودائع',table(['الرقم','التاريخ UTC','الشخص','ترك','أخذ','سجلها','ملاحظة','التصحيح'],[[f'<a href="/receipt/{r["id"]}">#{r["id"]}</a>',enc(r['created']),enc(r['person']),money(r['liability']) if r['liability']>0 else '—',money(-r['liability']) if r['liability']<0 else '—',enc(r['worker']),enc(r['note']),fix(r)] for r in moves]),'آخر 100 حركة. سجل خاص بالمؤسسة، منفصل عن النقاط.')
     return page(u,'ودائع المؤسسة',body)
 
 @app.post('/deposits')
