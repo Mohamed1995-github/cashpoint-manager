@@ -249,10 +249,18 @@ def point_id(c,u,f):
     if not p or not c.execute('SELECT 1 FROM points WHERE id=? AND org_id=? AND active=1',(p,u['org_id'])).fetchone(): raise ValueError('اختر نقطة نشطة.')
     return p
 
-def point_field(c,u):
-    if owner(u): return field('نقطة الخدمة',select('point_id',active_points(c,u),'اختر النقطة'))
-    r=c.execute('SELECT name FROM points WHERE id=? AND org_id=?',(u['point_id'],u['org_id'])).fetchone()
-    return field('نقطة الخدمة',f'<div class="fixed">{enc(r[0] if r else "غير محددة")}</div>')
+def point_picker(c,u,path,value):
+    """Choose the point first, so that the form below lists only its wallets."""
+    points=active_points(c,u) if owner(u) else []
+    if owner(u) and not points: raise ValueError('أضف نقطة خدمة من صفحة الإدارة أولاً.')
+    try: p=point_id(c,u,{'point_id':value or (points[0][0] if points else '')})
+    except TypeError: raise ValueError('اختر نقطة نشطة.')
+    if owner(u):
+        options=''.join(f'<option value="{i}"'+(' selected' if i==p else '')+f'>{enc(n)}</option>' for i,n in points)
+        top=card('نقطة الخدمة',f'<form method="get" action="{path}" class="actions">'+field('اختر النقطة',f'<select name="point_id">{options}</select>')+button('عرض')+'</form>')
+    else: top=''
+    name=c.execute('SELECT name FROM points WHERE id=? AND org_id=?',(p,u['org_id'])).fetchone()[0]
+    return p,top,f'<input type="hidden" name="point_id" value="{p}">'+field('نقطة الخدمة',f'<div class="fixed">{enc(name)}</div>')
 
 KINDS={'cashin':'إيداع في محفظة','cashout':'سحب من محفظة','daily_total':'إجمالي معاملات يومية','deposit':'وديعة باسم شخص','refund':'رد وديعة','cash_add':'تمويل الصندوق','cash_remove':'سحب تمويل الصندوق','wallet_add':'تمويل المحفظة','wallet_remove':'سحب تمويل المحفظة','cash_to_wallet':'تمويل المحفظة من الصندوق','wallet_to_cash':'استرجاع المحفظة إلى الصندوق','reverse':'عكس عملية'}
 
@@ -461,7 +469,7 @@ def deposit_account_card(total,day):
 def metric_cards(cards):
     return '<div class="metrics">'+''.join(f'<div class="metric {cls}"><span>{label}</span><strong>{money(v)} <small>MRU</small></strong><p>{sub}</p></div>' for label,v,sub,cls in cards)+'</div>'
 
-def transactions_overview(total,points,wallets,details,day):
+def transactions_overview(total,points,wallets,details,day,chosen):
     cards=[('رصيد المحافظ',total['float'],'جميع المحافظ الإلكترونية','wallet'),('الودائع المستحقة',total['liability'],'أموال محفوظة لأصحابها','deposit'),('الصناديق',total['cash']-total['liability'],'صناديق جميع النقاط، دون الودائع','cash'),('عمولات اليوم',total['day_rev'],'العمولات النقدية المسجلة','cash'),('إجمالي العمولات',total['revenue'],'منذ بدء التسجيل','wallet')]
     b='<h2 class="section-title">حسب المعاملات المسجلة</h2>'+metric_cards(cards)
     headers=['المحفظة','الرصيد الحالي','سحب الزبائن اليوم (+)','إيداع الزبائن اليوم (−)','عمولات اليوم']
@@ -470,7 +478,7 @@ def transactions_overview(total,points,wallets,details,day):
     b+=card('الحركة اليومية للمحافظ',table(headers,rows),'بالأوقية MRU · '+enc(day)+' · السحب يزيد رصيد المحفظة، والإيداع ينقصه. الرصيد يشمل التمويل والحركات السابقة.')
     b+=card('حسابات نقاط الخدمة',table(['النقطة','الصندوق','المحافظ','رأس مال النقطة','العمولات'],[[enc(r['name']),money(r['cash']),money(r['float']),money(r['float']+r['cash']),money(r['revenue'])] for r in points.values()]))
     if len(points)>1:
-        b+=card('تفاصيل المحافظ حسب نقطة الخدمة',table(['النقطة']+headers,[[enc(points[p]['name'])]+wallet_report_row(enc(wallets[w]['name']),r) for (p,w),r in details.items()]))
+        b+=card('تفاصيل المحافظ حسب نقطة الخدمة',table(['النقطة']+headers,[[enc(points[p]['name'])]+wallet_report_row(enc(wallets[w]['name']),r) for (p,w),r in details.items() if w in chosen.get(p,()) or any(r.values())]))
     b+=f'<div class="footnote">عمليات اليوم: {total["day_count"]} · توقيت موريتانيا (UTC). تُخصم القيود المعكوسة في يوم تسجيل التصحيح. الودائع التزامات والعمولات ليست صافي الربح.</div>'
     return b
 
@@ -497,7 +505,7 @@ def home(req:Request):
         b+=card('الربح والتكاليف',table(['الفترة','الربح','التكاليف'],[[label,money(g),money(e)] for label,g,e in periods]),'بالأوقية MRU · جميع النقاط')
         b+=card('آخر تسجيل يومي لكل نقطة',table(['النقطة','اليوم']+SHEET_HEADERS,[[enc(r['point']),sheet_link(r)]+sheet_figures(r) for r in latest])+'<div class="actions"><a class="secondary" href="/register">فتح التسجيل اليومي</a></div>','بالأوقية MRU')
         b+=deposit_account_card(total,day)
-        if u['tx_enabled']: b+=transactions_overview(total,points,wallets,details,day)
+        if u['tx_enabled']: b+=transactions_overview(total,points,wallets,details,day,{i:dict(point_wallets(c,u,i)) for i in points})
     expiry=u['subscription_until']
     if expiry: b='<div class="notice">الاشتراك نشط حتى '+enc(expiry)+' (شامل هذا اليوم).</div>'+b
     return page(u,'نظرة عامة',b)
@@ -508,8 +516,10 @@ def entry(req:Request):
     if not u: return redirect('/login')
     if not u['tx_enabled']: return failure(u,TX_OFF)
     with connect() as c:
-        b=point_field(c,u)+field('نوع المحفظة',select('wallet_id',active_wallets(c,u) if owner(u) else point_wallets(c,u,u['point_id']),'اختر المحفظة'))+field('نوع العملية',select('kind',[('cashin','إيداع في محفظة العميل'),('cashout','سحب من محفظة العميل')]))+field('المبلغ MRU',input_('amount','0.00','number'))+field('العمولة النقدية MRU', '<input type="number" name="fee" value="0" min="0" step="0.01" required>')+field('مرجع العملية / رقم الهاتف',input_('reference','اختياري',required=False))+field('ملاحظة',input_('note','اختياري',required=False))
-        b=card('معاملة محفظة إلكترونية',form(u,'/entry',b,'حفظ المعاملة')+'<div class="actions"><a class="secondary" href="/daily">إدخال إجمالي اليوم بدلاً من المعاملات الفردية</a></div>','الإيداع: يزيد الصندوق وينقص رصيد المحفظة. السحب: العكس. تسجل العمولة النقدية المقبوضة فقط.')
+        try: p,top,fixed=point_picker(c,u,'/entry',req.query_params.get('point_id'))
+        except ValueError as e: return failure(u,'اختر نقطة نشطة.' if 'invalid literal' in str(e) else str(e))
+        b=fixed+field('نوع المحفظة',select('wallet_id',point_wallets(c,u,p),'اختر المحفظة'))+field('نوع العملية',select('kind',[('cashin','إيداع في محفظة العميل'),('cashout','سحب من محفظة العميل')]))+field('المبلغ MRU',input_('amount','0.00','number'))+field('العمولة النقدية MRU', '<input type="number" name="fee" value="0" min="0" step="0.01" required>')+field('مرجع العملية / رقم الهاتف',input_('reference','اختياري',required=False))+field('ملاحظة',input_('note','اختياري',required=False))
+        b=top+card('معاملة محفظة إلكترونية',form(u,'/entry',b,'حفظ المعاملة')+'<div class="actions"><a class="secondary" href="/daily">إدخال إجمالي اليوم بدلاً من المعاملات الفردية</a></div>','الإيداع: يزيد الصندوق وينقص رصيد المحفظة. السحب: العكس. تسجل العمولة النقدية المقبوضة فقط.')
         if not owner(u):
             rows=c.execute('SELECT id,kind,amount,fee,created FROM ledger WHERE org_id=? AND user_id=? AND kind IN (\'cashin\',\'cashout\') ORDER BY id DESC LIMIT 5',(u['org_id'],u['id'])).fetchall()
             b+=card('آخر معاملاتك',table(['الرقم','النوع','المبلغ','العمولة','التاريخ UTC'],[[r['id'],KINDS[r['kind']],money(r['amount']),money(r['fee']),r['created']] for r in rows]))
@@ -1053,8 +1063,10 @@ def funding(req:Request):
     if not owner(u): return forbidden(u) if u else redirect('/login')
     if not u['tx_enabled']: return failure(u,TX_OFF)
     with connect() as c:
-        b=point_field(c,u)+field('نوع التمويل',select('kind',[(k,KINDS[k]) for k in ('cash_add','cash_remove','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash')]))+field('المحفظة (للعمليات الإلكترونية)', '<select name="wallet_id"><option value="">غير مطلوبة للصندوق</option>'+''.join(f'<option value="{i}">{enc(n)}</option>' for i,n in active_wallets(c,u))+'</select>')+field('المبلغ MRU',input_('amount','0.00','number'))+field('السبب / المرجع',input_('note','رصيد افتتاحي أو تسوية موثقة'))
-        return page(u,'تمويل الصناديق والمحافظ',card('تسجيل رصيد أو حركة تمويل',form(u,'/funding',b,'تسجيل التمويل'),'استخدم التمويل لإدخال الأرصدة الافتتاحية. التمويل ليس إيراداً، والنقل بين الصندوق والمحفظة لا يغير إجمالي السيولة.'))
+        try: p,top,fixed=point_picker(c,u,'/funding',req.query_params.get('point_id'))
+        except ValueError as e: return failure(u,'اختر نقطة نشطة.' if 'invalid literal' in str(e) else str(e))
+        b=fixed+field('نوع التمويل',select('kind',[(k,KINDS[k]) for k in ('cash_add','cash_remove','wallet_add','wallet_remove','cash_to_wallet','wallet_to_cash')]))+field('المحفظة (للعمليات الإلكترونية)', '<select name="wallet_id"><option value="">غير مطلوبة للصندوق</option>'+''.join(f'<option value="{i}">{enc(n)}</option>' for i,n in point_wallets(c,u,p))+'</select>')+field('المبلغ MRU',input_('amount','0.00','number'))+field('السبب / المرجع',input_('note','رصيد افتتاحي أو تسوية موثقة'))
+        return page(u,'تمويل الصناديق والمحافظ',top+card('تسجيل رصيد أو حركة تمويل',form(u,'/funding',b,'تسجيل التمويل'),'استخدم التمويل لإدخال الأرصدة الافتتاحية. التمويل ليس إيراداً، والنقل بين الصندوق والمحفظة لا يغير إجمالي السيولة.'))
 
 @app.post('/funding')
 async def funding_post(req:Request):
@@ -1207,7 +1219,7 @@ def ledger(req:Request):
     try:
         with connect() as c:
             workers=[(r['id'],r['name']) for r in c.execute('SELECT id,name FROM users WHERE org_id=? ORDER BY name',(u['org_id'],))]
-            filters='<form method="get" action="/ledger"><div class="form-grid">'+field('النقطة',filter_select('point',all_points(c,u),q.get('point')))+field('المحفظة',filter_select('wallet',active_wallets(c,u),q.get('wallet')))+field('المستخدم',filter_select('worker',workers,q.get('worker')))+field('من تاريخ',f'<input name="from" type="date" value="{enc(q.get("from",""))}">')+field('إلى تاريخ',f'<input name="to" type="date" value="{enc(q.get("to",""))}">')+'</div><div class="submit">'+button('تصفية')+'</div></form>'
+            filters='<form method="get" action="/ledger"><div class="form-grid">'+field('النقطة',filter_select('point',all_points(c,u),q.get('point')))+field('المحفظة',filter_select('wallet',point_wallets(c,u,int(q.get('point') or 0)),q.get('wallet')))+field('المستخدم',filter_select('worker',workers,q.get('worker')))+field('من تاريخ',f'<input name="from" type="date" value="{enc(q.get("from",""))}">')+field('إلى تاريخ',f'<input name="to" type="date" value="{enc(q.get("to",""))}">')+'</div><div class="submit">'+button('تصفية')+'</div></form>'
             rows=get_ledger(c,u,q,500)
             rr=[]
             for r in rows:

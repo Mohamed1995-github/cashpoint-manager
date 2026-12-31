@@ -462,6 +462,18 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(send(a,'/register',{**two,f'open_{ws["BIM"]}':'5'}).status_code,400)
         self.assertEqual(send(a,'/register',two).status_code,303)
         choose=lambda *ids:send(a,'/management',{'action':'point_wallets','id':second,'wallet':list(ids)}).status_code
+        # Every screen of the point lists its two wallets and no other.
+        self.assertEqual(send(a,'/management',{'action':'transactions','enabled':'1'}).status_code,303)
+        hidden_ones=[n for n in ws if n not in ('Bankily','Sedad')]
+        for path in ('/register?point_id=','/daily?point_id=','/entry?point_id=','/funding?point_id=','/days?point=','/ledger?point='):
+            text=a.get(path+str(second)).text; self.assertIn('Bankily',text,path)
+            for n in hidden_ones: self.assertNotIn(n,text,path+' '+n)
+        overview=a.get('/').text; overview=overview[overview.index('تفاصيل المحافظ حسب نقطة الخدمة'):]
+        for n in ws: self.assertEqual(f'<td>Second</td><td>{n}</td>' in overview,n in ('Bankily','Sedad'),n)
+        for kind,path in (('cashin','/entry'),('wallet_add','/funding')):
+            self.assertEqual(send(a,path,{'point_id':second,'kind':kind,'wallet_id':ws['BIM'],'amount':'1','fee':'0','note':'x'}).status_code,400)
+        self.assertEqual(a.get('/entry?point_id=x').status_code,400)
+        self.assertEqual(send(a,'/management',{'action':'transactions','enabled':'0'}).status_code,303)
         self.assertEqual(choose(sed),400)  # Bankily still holds 40 there
         self.assertEqual(choose(bank,ws['BIM']),303)
         page=a.get(f'/point/{second}/wallets').text
