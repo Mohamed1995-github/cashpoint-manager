@@ -5,3 +5,4 @@
 .daily-grid table input{min-width:120px;width:100%;padding:8px}.daily-grid td{vertical-align:middle}.daily-grid .table-wrap{margin-bottom:16px}.daily-grid td:first-child{font-weight:700}.daily-grid td:last-child{white-space:nowrap}aside nav{overflow-y:auto;min-height:0}@media(max-width:700px){aside nav{overflow-x:auto;overflow-y:hidden}}
 .section-title{margin:26px 0 14px}.register-save{margin:0 0 19px}.daily-grid td input:not([type=number]){min-width:130px}
 @media(max-width:700px){.daily-grid table input,.daily-grid td input:not([type=number]){min-width:84px;padding:8px 6px}.daily-grid input[type=number]{appearance:textfield;-moz-appearance:textfield}.daily-grid input::-webkit-inner-spin-button{appearance:none;margin:0}.daily-grid th{white-space:normal}.daily-grid td,.daily-grid th{padding:9px 5px}}
+.notice.warn{background:#fff1d6;color:#7a4e12}.daily-grid .fixed{padding:8px;text-align:right;font-variant-numeric:tabular-nums}

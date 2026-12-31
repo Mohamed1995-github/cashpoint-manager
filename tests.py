@@ -370,10 +370,12 @@ class IntegrationTests(unittest.TestCase):
         # Yesterday's closing (entered by the owner) becomes today's suggested opening.
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500',f'profit_{bank}':'7'}).status_code,303)
         self.assertEqual(send(w,'/register',{**base,'version':'1','day':yday,'cash_open':'1'}).status_code,400)
-        self.assertIn('value="1000"',w.get('/register').text)
+        page=w.get('/register').text
+        self.assertIn('<div class="fixed" title="من إغلاق اليوم السابق">1,000.00</div>',page)
+        self.assertNotIn(f'name="open_{bank}"',page); self.assertNotIn('name="cash_open"',page); self.assertIn(f'name="open_{sed}"',page)
         # Morning: opening only, by the worker, with a person leaving money.
         nonce=secrets.token_urlsafe(24)
-        morning={f'open_{bank}':'1000',f'open_{sed}':'200','cash_open':'500','newname_1':'Person One','newphone_1':'22','newleft_1':'300'}
+        morning={f'open_{bank}':'1',f'open_{sed}':'200','cash_open':'500','newname_1':'Person One','newphone_1':'22','newleft_1':'300'}
         self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
         self.assertEqual(save(w,morning,req_id=nonce).status_code,303)
         with app.connect() as c:
@@ -385,7 +387,7 @@ class IntegrationTests(unittest.TestCase):
         # Rejected as a whole: worker payout, stale page, foreign wallet, future day, overdrawn person.
         evening={f'open_{bank}':'1000',f'close_{bank}':'900',f'profit_{bank}':'15',f'open_{sed}':'200',f'close_{sed}':'250',f'profit_{sed}':'5','cash_open':'500','cash_close':'770'}
         future=(dt.date.fromisoformat(day)+dt.timedelta(days=1)).isoformat()
-        for cli,bad in [(w,{**evening,f'took_{person}':'1'}),(a,{**evening,'version':'0'}),(a,{**evening,'open_999999':'1'}),(a,{**evening,'day':future}),(a,{**evening,f'took_{person}':'301'}),(a,{**evening,'day':yday,f'left_{person}':'5'}),(a,{f'close_{bank}':'5'})]:
+        for cli,bad in [(w,{**evening,f'took_{person}':'1'}),(a,{**evening,'version':'0'}),(a,{**evening,'open_999999':'1'}),(a,{**evening,'day':future}),(a,{**evening,f'took_{person}':'301'}),(a,{**evening,'day':yday,f'left_{person}':'5'}),(a,{f'close_{sed}':'5'})]:
             r=send(cli,'/register',{**base,'version':'1',**bad}); self.assertEqual(r.status_code,400,bad)
         self.assertEqual(save(a,{**evening,f'took_{person}':'100'}).status_code,303)
         with app.connect() as c:
@@ -399,6 +401,26 @@ class IntegrationTests(unittest.TestCase):
         text=a.get('/register').text
         self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('Person One',text)
         self.assertNotIn('مراجعة اليوم',w.get('/register').text); self.assertNotIn('took_',w.get('/register').text)
+        # Expenses explain a lower closing cash and reduce the net profit.
+        spent={**evening,'cash_close':'730','expname_1':'كهرباء','expamount_1':'30','expname_3':'نقل','expamount_3':'10'}
+        self.assertEqual(save(w,{**evening,'expname_1':'بلا مبلغ'}).status_code,400)
+        self.assertEqual(save(w,spent).status_code,303)
+        text=a.get('/register').text
+        self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('كهرباء',text)
+        self.assertIn('<strong>صافي الربح بعد المصاريف</strong></td><td><strong>-20.00</strong>',text)
+        self.assertEqual(save(w,{**spent,'expname_3':'','expamount_3':''}).status_code,303)
+        with app.connect() as c: self.assertEqual((app.sheet_expenses(c,oid,day,day),app.latest_sheets(c,oid)[0]['expenses']),(3000,3000))
+        # Correcting yesterday's closing corrects today's opening, for this point only.
+        self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1010','cash_open':'400'}).status_code,303)
+        self.assertIn('لم يُغلق بالكامل',a.get('/register').text)
+        with app.connect() as c:
+            s=app.latest_sheets(c,oid)[0]; self.assertEqual((s['w_open'],s['cash_open']),(121000,40000))
+        self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1000','cash_open':'400','cash_close':'500'}).status_code,303)
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Second'}).status_code,303)
+        with app.connect() as c:
+            second=c.execute("SELECT id FROM points WHERE org_id=? AND name='Second'",(oid,)).fetchone()[0]
+            self.assertEqual(app.latest_sheets(c,oid)[0]['w_open'],120000)
+            self.assertEqual(app.carried_balances(c,oid,second,day),({},None,False))
         # Points: delete, restore, tenant isolation and preserved history.
         if other: self.assertEqual(send(a,'/management',{'action':'point_delete','id':other[0]}).status_code,400)
         self.assertEqual(send(w,'/management',{'action':'point_delete','id':main},'/register').status_code,403)
@@ -407,7 +429,7 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(a.get(f'/point/{main}/delete').status_code,200)
         self.assertEqual(send(a,'/management',{'action':'point_delete','id':main}).status_code,303)
         self.assertEqual(w.get('/register').headers['location'],'/login')
-        self.assertIn('أضف نقطة خدمة',a.get('/register').text)
+        self.assertIn('Second',a.get('/register').text)
         for path in ('/','/management','/deposits','/ledger'): self.assertEqual(a.get(path).status_code,200,path)
         with app.connect() as c:
             wid=c.execute("SELECT id FROM users WHERE org_id=? AND role='worker'",(oid,)).fetchone()[0]
