@@ -407,17 +407,17 @@ def metric_cards(cards):
     return '<div class="metrics">'+''.join(f'<div class="metric {cls}"><span>{label}</span><strong>{money(v)} <small>MRU</small></strong><p>{sub}</p></div>' for label,v,sub,cls in cards)+'</div>'
 
 def transactions_overview(total,points,wallets,details,day):
-    cards=[('رأس المال',total['float']+total['liability'],'أرصدة المحافظ + الودائع النقدية المتبقية','capital'),('رصيد المحافظ',total['float'],'جميع المحافظ الإلكترونية','wallet'),('الودائع المستحقة',total['liability'],'أموال محفوظة لأصحابها','deposit'),('السيولة النقدية',total['cash'],'صناديق جميع النقاط','cash'),('السيولة المتاحة',total['cash']-total['liability'],'بعد استبعاد الودائع','available'),('عمولات اليوم',total['day_rev'],'العمولات النقدية المسجلة','cash'),('إجمالي العمولات',total['revenue'],'منذ بدء التسجيل','wallet')]
+    cards=[('المحافظ + الودائع',total['float']+total['liability'],'حسب سجل المعاملات','wallet'),('رصيد المحافظ',total['float'],'جميع المحافظ الإلكترونية','wallet'),('الودائع المستحقة',total['liability'],'أموال محفوظة لأصحابها','deposit'),('السيولة النقدية',total['cash'],'صناديق جميع النقاط','cash'),('السيولة المتاحة',total['cash']-total['liability'],'بعد استبعاد الودائع','available'),('عمولات اليوم',total['day_rev'],'العمولات النقدية المسجلة','cash'),('إجمالي العمولات',total['revenue'],'منذ بدء التسجيل','wallet')]
     b='<h2 class="section-title">حسب المعاملات المسجلة</h2>'+metric_cards(cards)
     headers=['المحفظة','الرصيد الحالي','سحب الزبائن اليوم (+)','إيداع الزبائن اليوم (−)','عمولات اليوم']
     rows=[wallet_report_row(enc(w['name']),w) for w in wallets.values()]
     rows.append(wallet_report_row('<strong>الإجمالي</strong>',total))
     b+=card('الحركة اليومية للمحافظ',table(headers,rows),'بالأوقية MRU · '+enc(day)+' · السحب يزيد رصيد المحفظة، والإيداع ينقصه. الرصيد يشمل التمويل والحركات السابقة.')
     b+=deposit_account_card(total,points,day)
-    b+=card('حسابات نقاط الخدمة',table(['النقطة','النقد','المحافظ','الودائع','رأس المال (محافظ + ودائع)','المتاح نقداً','العمولات'],[[enc(r['name']),money(r['cash']),money(r['float']),money(r['liability']),money(r['float']+r['liability']),money(r['cash']-r['liability']),money(r['revenue'])] for r in points.values()]))
+    b+=card('حسابات نقاط الخدمة',table(['النقطة','النقد','المحافظ','الودائع','المحافظ + الودائع','المتاح نقداً','العمولات'],[[enc(r['name']),money(r['cash']),money(r['float']),money(r['liability']),money(r['float']+r['liability']),money(r['cash']-r['liability']),money(r['revenue'])] for r in points.values()]))
     if len(points)>1:
         b+=card('تفاصيل المحافظ حسب نقطة الخدمة',table(['النقطة']+headers,[[enc(points[p]['name'])]+wallet_report_row(enc(wallets[w]['name']),r) for (p,w),r in details.items()]))
-    b+=f'<div class="footnote">عمليات اليوم: {total["day_count"]} · توقيت موريتانيا (UTC). تُخصم القيود المعكوسة في يوم تسجيل التصحيح. رأس المال المعروض مؤشر حسب الصيغة المختارة، وليس صافي ملكية المؤسسة؛ الودائع التزامات والعمولات ليست صافي الربح.</div>'
+    b+=f'<div class="footnote">عمليات اليوم: {total["day_count"]} · توقيت موريتانيا (UTC). تُخصم القيود المعكوسة في يوم تسجيل التصحيح. الودائع التزامات والعمولات ليست صافي الربح.</div>'
     return b
 
 @app.get('/')
@@ -428,11 +428,16 @@ def home(req:Request):
     with connect() as c:
         day=today()
         total,points,wallets,details=financial_report(c,u['org_id'],day)
-        latest=latest_sheets(c,u['org_id']); month_profit=sheet_profit(c,u['org_id'],day[:8]+'01',day); day_profit=sheet_profit(c,u['org_id'],day,day)
-        month_spent=sheet_expenses(c,u['org_id'],day[:8]+'01',day); day_spent=sheet_expenses(c,u['org_id'],day,day)
-        held=sum(int(r['w_now']) for r in latest); cash=sum(int(r['cash_close'] if r['cash_close'] is not None else r['cash_open'] or 0) for r in latest)
-        cards=[('المحافظ والنقد',held+cash,'حسب آخر تسجيل يومي لكل نقطة','capital'),('رصيد المحافظ',held,'آخر تسجيل يومي','wallet'),('النقد الموجود',cash,'آخر تسجيل يومي','cash'),('الودائع المستحقة',total['liability'],'أموال محفوظة لأصحابها','deposit'),('ربح اليوم',day_profit,'قبل المصاريف، في جميع النقاط','available'),('مصاريف اليوم',day_spent,'في جميع النقاط','deposit'),('صافي ربح اليوم',day_profit-day_spent,'بعد المصاريف','available'),('مصاريف هذا الشهر',month_spent,'مجموع الأيام المسجلة','deposit'),('صافي ربح هذا الشهر',month_profit-month_spent,'بعد المصاريف','wallet')]
-        b=metric_cards(cards)+card('آخر تسجيل يومي لكل نقطة',table(['النقطة','اليوم']+SHEET_HEADERS,[[enc(r['point']),sheet_link(r)]+sheet_figures(r) for r in latest])+'<div class="actions"><a class="secondary" href="/register">فتح التسجيل اليومي</a></div>','بالأوقية MRU')
+        org=u['org_id']; latest=latest_sheets(c,org); month=day[:8]+'01'; begin='0000-01-01'
+        capital={r['point_id']:int(r['w_now'])+int(r['cash_close'] if r['cash_close'] is not None else r['cash_open'] or 0) for r in latest}
+        periods=[(label,sheet_profit(c,org,first,day),sheet_expenses(c,org,first,day)) for label,first in (('اليوم',day),('هذا الشهر',month),('منذ البداية',begin))]
+        _,profit,spent=periods[-1]
+        cards=[('رأس المال',sum(capital.values()),'مجموع أرصدة المحافظ والنقد','capital'),('مجموع الربح',profit,'قبل خصم التكاليف','available'),('مجموع التكاليف',spent,'المصاريف اليومية المسجلة','deposit'),('مجموع الودائع',total['liability'],'الباقي لأصحابها','deposit')]
+        b='<div class="four">'+metric_cards(cards)+'</div>'+card('الربح والتكاليف',table(['الفترة','الربح','التكاليف','الصافي'],[[label,money(g),money(e),money(g-e)] for label,g,e in periods]),'بالأوقية MRU · جميع النقاط')
+        sums=point_sums(c,org); owed={i:x['liability'] for i,x in points.items()}
+        prow=[(n,capital.get(i,0),*sums.get(i,(0,0)),owed.get(i,0)) for i,n,active in ((r['id'],point_label(r),r['active']) for r in c.execute('SELECT id,name,active FROM points WHERE org_id=? ORDER BY active DESC,name',(org,))) if active or i in sums]
+        b+=card('المجاميع حسب النقطة',table(['النقطة','رأس المال','مجموع الربح','مجموع التكاليف','مجموع الودائع'],[[enc(n)]+[money(v) for v in values] for n,*values in prow]),'بالأوقية MRU')
+        b+=card('آخر تسجيل يومي لكل نقطة',table(['النقطة','اليوم']+SHEET_HEADERS,[[enc(r['point']),sheet_link(r)]+sheet_figures(r) for r in latest])+'<div class="actions"><a class="secondary" href="/register">فتح التسجيل اليومي</a></div>','بالأوقية MRU')
         if not u['tx_enabled']: b+=deposit_account_card(total,points,day)
         else: b+=transactions_overview(total,points,wallets,details,day)
     expiry=u['subscription_until']
@@ -612,6 +617,13 @@ def sheet_profit(c,org,first,last):
 
 def sheet_expenses(c,org,first,last):
     return int(c.execute('SELECT COALESCE(SUM(e.amount),0) FROM daily_sheets s JOIN daily_sheet_expenses e ON e.org_id=s.org_id AND e.sheet_id=s.id WHERE s.org_id=? AND s.day>=? AND s.day<=?',(org,first,last)).fetchone()[0])
+
+def point_sums(c,org):
+    """All-time (profit, expenses) by point, for points that have daily sheets."""
+    return {r['point_id']:(int(r['profit']),int(r['expenses'])) for r in c.execute("""SELECT s.point_id,
+        COALESCE(SUM((SELECT SUM(i.profit) FROM daily_sheet_items i WHERE i.org_id=s.org_id AND i.sheet_id=s.id)),0) profit,
+        COALESCE(SUM((SELECT SUM(e.amount) FROM daily_sheet_expenses e WHERE e.org_id=s.org_id AND e.sheet_id=s.id)),0) expenses
+        FROM daily_sheets s WHERE s.org_id=? GROUP BY s.point_id""",(org,))}
 
 def carried_balances(c,org,p,day):
     """Opening balances are typed once; afterwards they are the previous closing.

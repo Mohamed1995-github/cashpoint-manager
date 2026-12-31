@@ -6,3 +6,4 @@
 .section-title{margin:26px 0 14px}.register-save{margin:0 0 19px}.daily-grid td input:not([type=number]){min-width:130px}
 @media(max-width:700px){.daily-grid table input,.daily-grid td input:not([type=number]){min-width:84px;padding:8px 6px}.daily-grid input[type=number]{appearance:textfield;-moz-appearance:textfield}.daily-grid input::-webkit-inner-spin-button{appearance:none;margin:0}.daily-grid th{white-space:normal}.daily-grid td,.daily-grid th{padding:9px 5px}}
 .notice.warn{background:#fff1d6;color:#7a4e12}.daily-grid .fixed{padding:8px;text-align:right;font-variant-numeric:tabular-nums}
+.four .metrics{grid-template-columns:repeat(4,minmax(0,1fr))}@media(max-width:1250px){.four .metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}

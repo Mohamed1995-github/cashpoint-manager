@@ -410,6 +410,11 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn('<strong>صافي الربح بعد المصاريف</strong></td><td><strong>-20.00</strong>',text)
         self.assertEqual(save(w,{**spent,'expname_3':'','expamount_3':''}).status_code,303)
         with app.connect() as c: self.assertEqual((app.sheet_expenses(c,oid,day,day),app.latest_sheets(c,oid)[0]['expenses']),(3000,3000))
+        # Four separate totals: capital 1150+730, profit 20+7, expenses 30, deposits 200.
+        home=a.get('/').text
+        for label,value in (('رأس المال','1,880.00'),('مجموع الربح','27.00'),('مجموع التكاليف','30.00'),('مجموع الودائع','200.00')):
+            self.assertRegex(home,f'<span>{label}</span><strong>{value} ')
+        self.assertIn('<td>1,880.00</td><td>27.00</td><td>30.00</td><td>200.00</td>',home)
         # Correcting yesterday's closing corrects today's opening, for this point only.
         self.assertEqual(save(a,{'day':yday,f'open_{bank}':'900',f'close_{bank}':'1010','cash_open':'400'}).status_code,303)
         self.assertIn('لم يُغلق بالكامل',a.get('/register').text)
