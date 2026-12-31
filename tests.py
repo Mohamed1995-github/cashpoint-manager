@@ -401,13 +401,13 @@ class IntegrationTests(unittest.TestCase):
         text=a.get('/register').text
         self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('Person One',text)
         self.assertNotIn('مراجعة اليوم',w.get('/register').text); self.assertNotIn('took_',w.get('/register').text)
-        # Expenses explain a lower closing cash and reduce the net profit.
+        # Expenses explain a lower closing cash; the profit itself is untouched.
         spent={**evening,'cash_close':'730','expname_1':'كهرباء','expamount_1':'30','expname_3':'نقل','expamount_3':'10'}
         self.assertEqual(save(w,{**evening,'expname_1':'بلا مبلغ'}).status_code,400)
         self.assertEqual(save(w,spent).status_code,303)
         text=a.get('/register').text
         self.assertIn('<strong>الفرق</strong></td><td><strong>0.00</strong>',text); self.assertIn('كهرباء',text)
-        self.assertIn('<strong>صافي الربح بعد المصاريف</strong></td><td><strong>-20.00</strong>',text)
+        self.assertNotIn('صافي الربح',text); self.assertNotIn('الصافي',a.get('/').text)  # shown, never deducted
         self.assertEqual(save(w,{**spent,'expname_3':'','expamount_3':''}).status_code,303)
         with app.connect() as c: self.assertEqual((app.sheet_expenses(c,oid,day,day),app.latest_sheets(c,oid)[0]['expenses']),(3000,3000))
         # Four separate totals: capital 1150+730, profit 20+7, expenses 30, deposits 200.

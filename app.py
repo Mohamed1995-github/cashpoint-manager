@@ -432,8 +432,8 @@ def home(req:Request):
         capital={r['point_id']:int(r['w_now'])+int(r['cash_close'] if r['cash_close'] is not None else r['cash_open'] or 0) for r in latest}
         periods=[(label,sheet_profit(c,org,first,day),sheet_expenses(c,org,first,day)) for label,first in (('اليوم',day),('هذا الشهر',month),('منذ البداية',begin))]
         _,profit,spent=periods[-1]
-        cards=[('رأس المال',sum(capital.values()),'مجموع أرصدة المحافظ والنقد','capital'),('مجموع الربح',profit,'قبل خصم التكاليف','available'),('مجموع التكاليف',spent,'المصاريف اليومية المسجلة','deposit'),('مجموع الودائع',total['liability'],'الباقي لأصحابها','deposit')]
-        b='<div class="four">'+metric_cards(cards)+'</div>'+card('الربح والتكاليف',table(['الفترة','الربح','التكاليف','الصافي'],[[label,money(g),money(e),money(g-e)] for label,g,e in periods]),'بالأوقية MRU · جميع النقاط')
+        cards=[('رأس المال',sum(capital.values()),'المحافظ والنقد، والودائع ضمنه','capital'),('مجموع الربح',profit,'منذ بداية التسجيل','available'),('مجموع التكاليف',spent,'للعرض فقط، لا تُخصم','deposit'),('مجموع الودائع',total['liability'],'الباقي لأصحابها','deposit')]
+        b='<div class="four">'+metric_cards(cards)+'</div>'+card('الربح والتكاليف',table(['الفترة','الربح','التكاليف'],[[label,money(g),money(e)] for label,g,e in periods]),'بالأوقية MRU · جميع النقاط')
         sums=point_sums(c,org); owed={i:x['liability'] for i,x in points.items()}
         prow=[(n,capital.get(i,0),*sums.get(i,(0,0)),owed.get(i,0)) for i,n,active in ((r['id'],point_label(r),r['active']) for r in c.execute('SELECT id,name,active FROM points WHERE org_id=? ORDER BY active DESC,name',(org,))) if active or i in sums]
         b+=card('المجاميع حسب النقطة',table(['النقطة','رأس المال','مجموع الربح','مجموع التكاليف','مجموع الودائع'],[[enc(n)]+[money(v) for v in values] for n,*values in prow]),'بالأوقية MRU')
@@ -606,8 +606,8 @@ def sheet_closed(s): return s['cash_open'] is not None and s['cash_close'] is no
 def optional_money(v): return '—' if v is None else money(v)
 def sheet_status(s): return '<span class="status-badge active">مكتمل</span>' if sheet_closed(s) else '<span class="status-badge pending">في انتظار الإغلاق</span>'
 def sheet_link(s): return f'<a href="/register?point_id={s["point_id"]}&amp;day={enc(s["day"])}">{enc(s["day"])}</a>'
-def sheet_figures(s): return [money(s['w_open']),money(s['w_close']) if not s['pending'] else '—',optional_money(s['cash_open']),optional_money(s['cash_close']),money(s['profit']),money(s['expenses']),money(s['profit']-s['expenses']),sheet_status(s)]
-SHEET_HEADERS=['المحافظ عند الافتتاح','المحافظ عند الإغلاق','النقد عند الافتتاح','النقد عند الإغلاق','ربح اليوم','المصاريف','صافي الربح','الحالة']
+def sheet_figures(s): return [money(s['w_open']),money(s['w_close']) if not s['pending'] else '—',optional_money(s['cash_open']),optional_money(s['cash_close']),money(s['profit']),money(s['expenses']),sheet_status(s)]
+SHEET_HEADERS=['المحافظ عند الافتتاح','المحافظ عند الإغلاق','النقد عند الافتتاح','النقد عند الإغلاق','ربح اليوم','المصاريف','الحالة']
 
 def latest_sheets(c,org):
     return c.execute(SHEET_SQL+' AND p.active=1 AND s.day=(SELECT MAX(x.day) FROM daily_sheets x WHERE x.org_id=s.org_id AND x.point_id=s.point_id) GROUP BY s.id,p.id ORDER BY p.name',(org,)).fetchall()
@@ -745,7 +745,7 @@ def register(req:Request):
         b+='<div class="submit register-save">'+button('حفظ التسجيل اليومي')+'</div></form>'
         if owner(u) and summary and sheet_closed(summary):
             change=int(summary['w_close'])+cash_close-int(summary['w_open'])-cash_open; spent=int(summary['expenses']); gross=change-(left-taken)+spent; profit=int(summary['profit'])
-            b+=card('مراجعة اليوم',table(['البيان','MRU'],[['تغير المحافظ والنقد بين الافتتاح والإغلاق',money(change)],['ناقص صافي ودائع الأشخاص (ترك − أخذ)',money(left-taken)],['زائد المصاريف المدفوعة',money(spent)],['الربح المحسوب من الأرصدة',money(gross)],['الربح المسجل',money(profit)],['<strong>الفرق</strong>','<strong>'+money(gross-profit)+'</strong>'],['<strong>صافي الربح بعد المصاريف</strong>','<strong>'+money(profit-spent)+'</strong>']]),'الفرق صفر يعني أن الأرصدة مطابقة للربح المسجل. إضافة رأس مال أو سحبه تظهر هنا كفرق.')
+            b+=card('مراجعة اليوم',table(['البيان','MRU'],[['تغير المحافظ والنقد بين الافتتاح والإغلاق',money(change)],['ناقص صافي ودائع الأشخاص (ترك − أخذ)',money(left-taken)],['زائد المصاريف المدفوعة',money(spent)],['الربح المحسوب من الأرصدة',money(gross)],['الربح المسجل',money(profit)],['<strong>الفرق</strong>','<strong>'+money(gross-profit)+'</strong>']]),'الفرق صفر يعني أن الأرصدة مطابقة للربح المسجل. المصاريف تُستعمل هنا لمطابقة النقد فقط ولا تُخصم من الربح. إضافة رأس مال أو سحبه تظهر كفرق.')
         if owner(u):
             history=c.execute(SHEET_SQL+' AND s.point_id=? GROUP BY s.id,p.id ORDER BY s.day DESC LIMIT 31',(org,p)).fetchall()
             b+=card('الأيام المسجلة',table(['اليوم']+SHEET_HEADERS,[[sheet_link(s)]+sheet_figures(s) for s in history]),'آخر 31 يوماً مسجلاً لهذه النقطة.')
