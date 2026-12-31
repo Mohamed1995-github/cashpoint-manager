@@ -477,6 +477,21 @@ class IntegrationTests(unittest.TestCase):
         self.assertEqual(send(a,'/management',{'action':'transactions','enabled':'0'}).status_code,303)
         self.assertEqual(choose(sed),400)  # Bankily still holds 40 there
         self.assertEqual(choose(bank,ws['BIM']),303)
+        # The register follows the new choice at once, and points switch in one click.
+        page=a.get(f'/register?point_id={second}&day={day}').text
+        self.assertIn('BIM',page); self.assertNotIn('Sedad',page)
+        self.assertIn(f'<a href="/register?point_id={main}&amp;day={day}">',page); self.assertIn(f'<a href="/register?point_id={second}&amp;day={day}" class="on"',page)
+        # A wallet left at 0 without a closing does not block the day once removed.
+        old=(dt.date.fromisoformat(day)-dt.timedelta(days=3)).isoformat()
+        def third_day():
+            with app.connect() as c: return c.execute(app.SHEET_SQL+' AND s.point_id=? GROUP BY s.id,p.id',(oid,third)).fetchone(),app.carried_balances(c,oid,third,day)[2]
+        self.assertEqual(send(a,'/management',{'action':'point','name':'Third','wallet':[bank,sed]}).status_code,303)
+        with app.connect() as c: third=c.execute("SELECT id FROM points WHERE org_id=? AND name='Third'",(oid,)).fetchone()[0]
+        self.assertEqual(send(a,'/register',{'point_id':third,'day':old,'version':'0','cash_open':'0','cash_close':'0',f'open_{bank}':'0',f'close_{bank}':'0',f'open_{sed}':'0'}).status_code,303)
+        self.assertEqual((third_day()[0]['pending'],third_day()[1]),(1,True))
+        self.assertEqual(send(a,'/management',{'action':'point_wallets','id':third,'wallet':[bank]}).status_code,303)
+        self.assertEqual((third_day()[0]['pending'],third_day()[1]),(0,False))
+        self.assertNotIn('Sedad',a.get(f'/register?point_id={third}').text)
         page=a.get(f'/point/{second}/wallets').text
         self.assertIn(f'value="{bank}" checked',page); self.assertNotIn(f'value="{sed}" checked',page)
         self.assertEqual(w.get(f'/point/{second}/wallets').status_code,403)
@@ -494,7 +509,7 @@ class IntegrationTests(unittest.TestCase):
         for path in ('/','/management','/deposits','/ledger'): self.assertEqual(a.get(path).status_code,200,path)
         with app.connect() as c:
             wid=c.execute("SELECT id FROM users WHERE org_id=? AND role='worker'",(oid,)).fetchone()[0]
-            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_sheets WHERE org_id=?',(oid,)).fetchone()[0],3)
+            self.assertEqual(c.execute('SELECT COUNT(*) FROM daily_sheets WHERE org_id=?',(oid,)).fetchone()[0],4)
         self.assertEqual(send(a,'/management',{'action':'toggle','user_id':wid}).status_code,400)
         # Adding the same name brings the point back with its history.
         self.assertEqual(send(a,'/management',{'action':'point','name':'النقطة الرئيسية','wallet':list(ws.values())}).status_code,303)
